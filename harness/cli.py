@@ -953,9 +953,14 @@ def soak_report(
   "--timeout", default=900.0, show_default=True,
   help="Per-corpus-run timeout in seconds.",
 )
+@click.option(
+  "--no-bundle", is_flag=True,
+  help="Skip the whole-bundle load section. It is the only part of "
+       "this command that can observe a defect in the artifact SET.",
+)
 def selftest(
   fwl_src: Path, corpus: tuple[Path, ...], only: str | None,
-  python_bin: str, timeout: float,
+  python_bin: str, timeout: float, no_bundle: bool,
 ) -> None:
   """Plant known defects in the compiler; prove the harness sees them.
 
@@ -965,8 +970,16 @@ def selftest(
   oracle. A green run here is what makes a green run anywhere else
   worth believing.
 
+  Two sections, two instruments, two denominators — deliberately never
+  added together. The corpus section runs `fwl test`, which loads ONE
+  object at a time. The whole-bundle section loads EVERY object of a
+  multi-zone bundle under one bpffs pin root, which is the only way to
+  observe a defect that is a property of the artifact set rather than
+  of any single program.
+
   Exits non-zero if any mutation went undetected, if a mutation could
-  not be applied, or if the baseline corpus was not green.
+  not be applied, if the baseline corpus was not green, or if a bundle
+  scenario did not do what it declares.
   """
   chosen = CATALOGUE
   if only:
@@ -1090,12 +1103,25 @@ def selftest(
       f"[magenta]{len(report.uncovered)} mutation(s) excluded from "
       f"that rate — the corpus cannot see them at all[/magenta]: {ids}"
     )
-  if report.sound:
+
+  bundle_ok = True if no_bundle else _selftest_bundle_section(
+    fwl_src, python_bin
+  )
+  if no_bundle:
+    _console.print(
+      "\n[yellow]whole-bundle section skipped[/yellow] — nothing in "
+      "this run observed a multi-zone bundle load, so nothing here is "
+      "evidence about defects in the artifact set."
+    )
+
+  if report.sound and bundle_ok:
     _console.print(
       "[green]The harness fails when it should. Green runs mean "
       "something.[/green]"
     )
     return
+  if report.sound:
+    sys.exit(1)
   # Two different failures, two different fixes. Saying "the harness
   # is blind" when the real problem is "this corpus has no such case"
   # sends the reader to the wrong file.
@@ -1114,6 +1140,80 @@ def selftest(
     " Treat any green run as unproven until this passes."
   )
   sys.exit(1)
+
+
+def _selftest_bundle_section(fwl_src: Path, python_bin: str) -> bool:
+  """Run the whole-bundle load section; True when it behaved.
+
+  Reported apart from the corpus numbers on purpose. The two sections
+  measure different things with different instruments, and one rate
+  spanning both would describe neither: no corpus case is a multi-zone
+  bundle load, and no bundle scenario is a packet verdict.
+  """
+  import tempfile as _tempfile
+
+  from .selftest import bundle as bundle_mod
+  from .selftest.engine import make_shim
+
+  _console.print(
+    "\n[bold]whole-bundle load[/bold] — every zone object of a bundle "
+    "resident at once under one bpffs pin root, which is what `fd` "
+    "does and what no single-object oracle can reproduce"
+  )
+  package = (fwl_src / "fwl").resolve()
+  with _tempfile.TemporaryDirectory(prefix="hone-bundle-shim-") as tmp:
+    shim = make_shim(Path(tmp), fwl_src.resolve(), python_bin)
+    try:
+      results = bundle_mod.run_scenarios(str(shim))
+      mutants = [
+        bundle_mod.run_mutation(package, mut, python_bin)
+        for mut in bundle_mod.BUNDLE_MUTATIONS
+      ]
+    except bundle_mod.BundleUnavailable as exc:
+      _console.print(
+        f"\n[red bold]>> whole-bundle section could not run[/red "
+        f"bold] — {exc}\nThis is NOT a skip anything may inherit: a "
+        "defect in the artifact set went unmeasured in this run. It "
+        "needs root, clang and a bpffs."
+      )
+      return False
+
+  _render_bundle_results(results)
+  measured = [r for r in results if not r.control]
+  stale = [r for r in measured if r.stale_declaration]
+  if stale:
+    _console.print(
+      f"[red]{len(stale)} bundle scenario(s) declared open now "
+      "PASS[/red] — drop the declaration, or the next regression of "
+      "that property is excused: "
+      + ", ".join(r.scenario.id for r in stale)
+    )
+  caught = [m for m in mutants if m.status == "detected"]
+  for res in mutants:
+    tag = (
+      "[green]DETECTED[/green]" if res.status == "detected"
+      else f"[red]{res.status.upper()}[/red]"
+    )
+    _console.print(f"{tag}  {res.mutation.id}")
+    if res.detail:
+      _console.print(f"          {res.detail}", markup=False)
+  _console.print(
+    f"[bold]bundle mutation detection {len(caught)}/{len(mutants)}"
+    "[/bold]"
+  )
+  declared = [r for r in measured if r.scenario.open_finding]
+  if declared:
+    _console.print(
+      f"[yellow]{len(declared)} bundle scenario(s) fail by "
+      "declaration[/yellow] — they reproduce an open finding whose "
+      "fix is not on this branch. They are reported every run and "
+      "are excluded from the mutation signal, never hidden: "
+      + ", ".join(r.scenario.id for r in declared)
+    )
+  return (
+    all(r.as_expected for r in measured)
+    and all(m.as_expected for m in mutants)
+  )
 
 
 @main.command("corpus-coverage")
@@ -1448,6 +1548,227 @@ def corpus_mint(
     "[yellow]verify before committing[/yellow]: fwl test "
     f"{out}"
   )
+
+
+@main.command("bundle-check")
+@click.option(
+  "--fwl-src", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f/fwl"), show_default=True,
+  help="Directory CONTAINING the fwl/ package.",
+)
+@click.option(
+  "--only", default=None,
+  help="Run a single scenario by id instead of all of them.",
+)
+@click.option(
+  "--python", "python_bin", default="python3", show_default=True,
+  help="Interpreter the fwl shim invokes.",
+)
+@click.option(
+  "--no-control", is_flag=True,
+  help="Skip the harness-side control arm (not recommended: without "
+       "it an always-red check and a discriminating one look alike).",
+)
+@click.option(
+  "--mutate", "mutate", default=None,
+  help="Plant a bundle mutation ('all' or an id) in a copy of the "
+       "compiler and report whether the scenarios catch it.",
+)
+def bundle_check(
+  fwl_src: Path, only: str | None, python_bin: str, no_control: bool,
+  mutate: str | None,
+) -> None:
+  """Load a whole multi-zone bundle at once and check zone isolation.
+
+  Every other behavioural oracle here loads ONE object at a time,
+  because that is what BPF_PROG_RUN does. A defect that only exists
+  when several objects of a bundle are resident together therefore
+  cannot arise, and hone is blind to it by construction — 587 corpus
+  cases and eight hunts passed while one was live.
+
+  This loads every zone object of a bundle under ONE bpffs pin root,
+  the way `fd` does, drives traffic into one zone and asks the
+  behavioural question: did another zone's private counters move? The
+  load half (does every object still load?) is reported too, but it is
+  the weaker half: the equal-slot-count bundle loads fine and
+  cross-wires silently, which is the dangerous case.
+
+  Exits non-zero when a scenario's outcome is not what it declares.
+  """
+  import tempfile as _tempfile
+
+  from .selftest import bundle as bundle_mod
+  from .selftest.engine import make_shim
+
+  chosen = bundle_mod.SCENARIOS
+  if only:
+    scn = bundle_mod.by_id(only)
+    if scn is None:
+      ids = ", ".join(s.id for s in bundle_mod.SCENARIOS)
+      _console.print(f"[red]unknown scenario '{only}'[/red] — {ids}")
+      sys.exit(2)
+    chosen = (scn,)
+
+  if os.geteuid() != 0:
+    _console.print(
+      "[red bold]>> not root[/red bold] — loading BPF objects and "
+      "creating pins under /sys/fs/bpf (mode 700) both need "
+      "privilege. This command will report `unavailable`, which is "
+      "NOT a pass. Run it as root on the measurement host."
+    )
+
+  _console.print(
+    f"[bold]bundle-check[/bold]  {len(chosen)} scenario(s)  "
+    f"fwl-src={fwl_src}"
+  )
+
+  if mutate:
+    if mutate == "all":
+      muts = bundle_mod.BUNDLE_MUTATIONS
+    else:
+      one = bundle_mod.mutation_by_id(mutate)
+      if one is None:
+        ids = ", ".join(m.id for m in bundle_mod.BUNDLE_MUTATIONS)
+        _console.print(f"[red]unknown mutation '{mutate}'[/red] — {ids}")
+        sys.exit(2)
+      muts = (one,)
+    _run_bundle_mutations(bundle_mod, fwl_src, muts, chosen, python_bin)
+    return
+
+  with _tempfile.TemporaryDirectory(prefix="hone-bundle-shim-") as tmp:
+    shim = make_shim(Path(tmp), fwl_src.resolve(), python_bin)
+    try:
+      results = bundle_mod.run_scenarios(
+        str(shim), chosen, with_control=not no_control
+      )
+    except bundle_mod.BundleUnavailable as exc:
+      _console.print(
+        f"\n[red bold]UNAVAILABLE[/red bold] — {exc}\n"
+        "This is not a pass and not a skip that anything may inherit: "
+        "the check did not run at all."
+      )
+      sys.exit(2)
+
+  _render_bundle_results(results)
+  measured = [r for r in results if not r.control]
+  bad = [r for r in measured if not r.as_expected]
+  stale = [r for r in measured if r.stale_declaration]
+  if stale:
+    _console.print(
+      f"[red]{len(stale)} scenario(s) declared open now PASS[/red] — "
+      "drop the `open_finding` declaration, or the next real "
+      "regression of that property is excused: "
+      + ", ".join(r.scenario.id for r in stale)
+    )
+    sys.exit(1)
+  if bad:
+    sys.exit(1)
+
+
+def _run_bundle_mutations(
+  bundle_mod, fwl_src: Path, muts, scenarios, python_bin: str
+) -> None:
+  """Plant each bundle mutation and report whether it was caught."""
+  package = (fwl_src / "fwl").resolve()
+  if not (package / "cli.py").exists():
+    _console.print(
+      f"[red]no fwl package at {package}[/red] — --fwl-src must name "
+      "the directory that CONTAINS the fwl/ package"
+    )
+    sys.exit(2)
+  live = [s for s in scenarios if not s.open_finding]
+  _console.print(
+    f"planting {len(muts)} bundle mutation(s); {len(live)} of "
+    f"{len(scenarios)} scenario(s) are live (the rest are declared "
+    "open and fail with or without a defect, so they carry no signal)"
+  )
+  outcomes = []
+  for mut in muts:
+    try:
+      res = bundle_mod.run_mutation(
+        package, mut, python_bin, scenarios=scenarios
+      )
+    except bundle_mod.BundleUnavailable as exc:
+      _console.print(f"\n[red bold]UNAVAILABLE[/red bold] — {exc}")
+      sys.exit(2)
+    outcomes.append(res)
+    tag = {
+      "detected": "[green]DETECTED[/green]",
+      "undetected": "[red]UNDETECTED[/red]",
+      "inconclusive": "[red bold]INCONCLUSIVE[/red bold]",
+      "not_applied": "[yellow]NOT APPLIED[/yellow]",
+    }.get(res.status, f"[yellow]{res.status.upper()}[/yellow]")
+    _console.print(f"\n{tag}  {mut.id}")
+    _console.print(f"          {mut.description}")
+    if res.detail:
+      _console.print(f"          {res.detail}", markup=False)
+    for arm in res.results:
+      _console.print(
+        f"            {arm.scenario.id}: {arm.status}", markup=False
+      )
+  caught = [r for r in outcomes if r.status == "detected"]
+  _console.print(
+    f"\n[bold]bundle mutation detection {len(caught)}/{len(outcomes)}"
+    f"[/bold]  over {len(live)} live scenario(s)"
+  )
+  if any(not r.as_expected for r in outcomes):
+    sys.exit(1)
+
+
+def _render_bundle_results(results) -> None:
+  """Print one line group per bundle scenario arm."""
+  _console.print("")
+  for res in results:
+    tag = {
+      "isolated": "[green]ISOLATED[/green]",
+      "shared": "[green]SHARED[/green]",
+      "aliased": "[red]ALIASED[/red]",
+      "not_shared": "[red]NOT SHARED[/red]",
+      "load_failed": "[red]LOAD FAILED[/red]",
+      "inconclusive": "[red bold]INCONCLUSIVE[/red bold]",
+    }.get(res.status, f"[yellow]{res.status.upper()}[/yellow]")
+    arm = " [dim](harness control arm)[/dim]" if res.control else ""
+    _console.print(f"{tag}  {res.scenario.id}{arm}")
+    _console.print(f"          {res.scenario.description}")
+    loads = ", ".join(
+      f"{z.zone}={'loaded' if z.loaded else 'REFUSED'}"
+      for z in res.zones
+    )
+    _console.print(f"          zone objects: {loads}")
+    if res.counters:
+      counts = "  ".join(
+        f"{zone}:{sum(slots.values())}"
+        for zone, slots in sorted(res.counters.items())
+      )
+      _console.print(f"          counters after drive: {counts}")
+    if res.detail:
+      # markup off: details quote libbpf and carry map ids, and a
+      # console that swallows `[...]` as a style tag would silently
+      # drop exactly the evidence the line exists to deliver.
+      _console.print(f"          {res.detail}", markup=False)
+    if res.scenario.open_finding and not res.control:
+      _console.print(
+        f"          [yellow]declared open[/yellow]: reproduces "
+        f"finding/{res.scenario.open_finding} — the fix is in the "
+        "emitter and is not on this branch, so this failure is "
+        "expected and is reported, not hidden."
+      )
+  measured = [r for r in results if not r.control]
+  passed = [r for r in measured if r.passed]
+  _console.print(
+    f"\n[bold]bundle scenarios {len(passed)}/{len(measured)} "
+    f"passing[/bold]"
+  )
+  controls = [r for r in results if r.control]
+  if controls:
+    ok = [r for r in controls if r.passed]
+    _console.print(
+      f"[dim]control arms {len(ok)}/{len(controls)} passing — the "
+      "same scenarios with the harness renaming the zone-private "
+      "maps in the emitted artifact. A control that also fails means "
+      "the check is red for some other reason and proves nothing "
+      "about pin names.[/dim]"
+    )
 
 
 if __name__ == "__main__":

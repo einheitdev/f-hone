@@ -159,6 +159,12 @@ program, HTML fragments, CLI adapter metadata.
   script lives in the *compiler's* tree, not the daemon's, and the
   planning doc says plainly that `LoadZoneBundle()` is
   "syntax-verified only".
+  `hone bundle-check` covers the *compiler's* half of this contract —
+  it performs the same shared-pin-root open on the emitted objects and
+  asserts what must and must not be shared across zones — but it does
+  not execute a line of `bpf_loader.cc`. A green bundle-check says the
+  artifacts are loadable together; it says nothing about the daemon
+  code that loads them.
 - `EngineInit` / `EngineRun` / `EngineStop` — no test builds an engine
   and runs the control loop.
 - `HandleRequest` — **every ZMQ command dispatch path is untested**,

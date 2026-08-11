@@ -1,0 +1,504 @@
+"""Properties of the whole-bundle load check.
+
+The check itself needs root and a bpffs, so these tests pin the parts
+that decide what a run MEANS: the vacuity guards, the classification,
+and the scenario set. Those are the parts that, if wrong, would let a
+run print a pass while having observed nothing — the exact defect the
+module exists to catch, one level up.
+"""
+from __future__ import annotations
+
+import re
+import struct
+
+import pytest
+
+from harness.selftest import bundle
+
+
+class _FakeLib:
+  """Stand-in for libbpf that returns scripted per-zone counters."""
+
+  def __init__(self, counters: dict[int, dict[int, int]]) -> None:
+    # obj handle -> {slot: value}
+    self.counters = counters
+    self.actions: list[str] = []
+
+  def bpf_object__find_map_by_name(self, obj, name):
+    if name == b"fwl_stages":
+      return 0
+    return obj
+
+  def bpf_object__find_program_by_name(self, obj, name):
+    return obj if name == b"fwl_prog" else 0
+
+  def bpf_program__fd(self, prog):
+    return prog
+
+  def bpf_map__fd(self, bpf_map):
+    return bpf_map
+
+  def bpf_map__max_entries(self, bpf_map):
+    return 4
+
+
+def _patch_runtime(monkeypatch, lib, action_by_fd):
+  """Route the module's kernel calls at the fake."""
+  monkeypatch.setattr(
+    bundle, "_read_counters",
+    lambda _lib, obj, _slots, _zone="": lib.counters.get(obj, {}),
+  )
+  monkeypatch.setattr(
+    bundle, "_entry_prog_fd", lambda _lib, obj: obj
+  )
+  monkeypatch.setattr(
+    bundle, "_prog_test_run",
+    lambda fd, _pkt: action_by_fd(fd),
+  )
+
+
+def _isolation_scenario(**kwargs) -> bundle.Scenario:
+  base = dict(
+    id="t", description="d", policy="p", asserts="isolation",
+    drive_zone="lan", drive_packet=b"x", expect_drive_action="pass",
+  )
+  base.update(kwargs)
+  return bundle.Scenario(**base)
+
+
+def _result(scn, zones) -> bundle.BundleResult:
+  res = bundle.BundleResult(scenario=scn, status="inconclusive")
+  res.zones = [
+    bundle.ZoneLoad(zone=z, loaded=True, counter_slots=4)
+    for z in zones
+  ]
+  return res
+
+
+# --- the vacuity guards ----------------------------------------------
+
+def test_quiet_zone_zero_is_not_a_pass_when_nothing_was_counted(
+  monkeypatch,
+) -> None:
+  """The whole point: 0 because nothing arrived is not isolation.
+
+  Both zones read zero. Without the guard that reads as a clean pass,
+  which is the green wall rebuilt at bundle scale.
+  """
+  scn = _isolation_scenario()
+  lib = _FakeLib({1: {}, 2: {}})
+  _patch_runtime(monkeypatch, lib, lambda fd: "pass")
+  res = _result(scn, ["lan", "wan"])
+  bundle._assert_isolation(lib, scn, {"lan": 1, "wan": 2}, res, "")
+  assert res.status == "inconclusive"
+  assert not res.passed
+  assert "means 'no traffic'" in res.detail
+
+
+def test_isolation_passes_only_when_the_drive_zone_counted(
+  monkeypatch,
+) -> None:
+  scn = _isolation_scenario()
+  lib = _FakeLib({1: {0: 3}, 2: {}})
+  _patch_runtime(monkeypatch, lib, lambda fd: "pass")
+  res = _result(scn, ["lan", "wan"])
+  bundle._assert_isolation(lib, scn, {"lan": 1, "wan": 2}, res, "")
+  assert res.status == "isolated"
+  assert res.passed
+
+
+def test_counters_moving_together_is_aliased_not_isolated(
+  monkeypatch,
+) -> None:
+  """The silent half of the defect, which -EINVAL checks never see."""
+  scn = _isolation_scenario()
+  lib = _FakeLib({1: {0: 3}, 2: {0: 3}})
+  _patch_runtime(monkeypatch, lib, lambda fd: "pass")
+  res = _result(scn, ["lan", "wan"])
+  bundle._assert_isolation(lib, scn, {"lan": 1, "wan": 2}, res, "")
+  assert res.status == "aliased"
+  assert not res.passed
+  assert "wan=3" in res.detail
+
+
+def test_wrong_drive_action_is_inconclusive_not_isolated(
+  monkeypatch,
+) -> None:
+  """A packet that took another path tested nothing about isolation."""
+  scn = _isolation_scenario()
+  lib = _FakeLib({1: {}, 2: {}})
+  _patch_runtime(monkeypatch, lib, lambda fd: "drop")
+  res = _result(scn, ["lan", "wan"])
+  bundle._assert_isolation(lib, scn, {"lan": 1, "wan": 2}, res, "")
+  assert res.status == "inconclusive"
+
+
+def test_a_zone_that_refused_to_load_is_load_failed(monkeypatch) -> None:
+  scn = _isolation_scenario()
+  lib = _FakeLib({})
+  _patch_runtime(monkeypatch, lib, lambda fd: "pass")
+  res = _result(scn, ["lan", "wan"])
+  res.zones[1].loaded = False
+  res.zones[1].errno = 22
+  bundle._assert_isolation(lib, scn, {"lan": 1}, res, "")
+  assert res.status == "load_failed"
+  assert "wan (errno 22)" in res.detail
+
+
+def test_sharing_probe_that_already_answers_is_inconclusive(
+  monkeypatch,
+) -> None:
+  """A probe that passes before the drive proves nothing after it."""
+  scn = bundle.Scenario(
+    id="t", description="d", policy="p", asserts="sharing",
+    drive_zone="lan", drive_packet=b"x", expect_drive_action="pass",
+    probe_zone="wan", probe_packet=b"y", expect_probe_action="pass",
+  )
+  lib = _FakeLib({})
+  _patch_runtime(monkeypatch, lib, lambda fd: "pass")
+  res = _result(scn, ["lan", "wan"])
+  bundle._assert_sharing(lib, scn, {"lan": 1, "wan": 2}, res, "")
+  assert res.status == "inconclusive"
+  assert "does not discriminate" in res.detail
+
+
+def test_sharing_passes_only_when_the_answer_flips(monkeypatch) -> None:
+  scn = bundle.Scenario(
+    id="t", description="d", policy="p", asserts="sharing",
+    drive_zone="lan", drive_packet=b"x", expect_drive_action="pass",
+    probe_zone="wan", probe_packet=b"y", expect_probe_action="pass",
+  )
+  lib = _FakeLib({})
+  seen = {"probe": 0}
+
+  def action(fd):
+    if fd == 2:
+      seen["probe"] += 1
+      return "drop" if seen["probe"] == 1 else "pass"
+    return "pass"
+
+  _patch_runtime(monkeypatch, lib, action)
+  res = _result(scn, ["lan", "wan"])
+  bundle._assert_sharing(lib, scn, {"lan": 1, "wan": 2}, res, "")
+  assert res.status == "shared"
+  assert res.pre_probe_action == "drop"
+  assert res.post_probe_action == "pass"
+
+
+def test_sharing_that_never_flips_is_not_shared(monkeypatch) -> None:
+  scn = bundle.Scenario(
+    id="t", description="d", policy="p", asserts="sharing",
+    drive_zone="lan", drive_packet=b"x", expect_drive_action="pass",
+    probe_zone="wan", probe_packet=b"y", expect_probe_action="pass",
+  )
+  lib = _FakeLib({})
+  _patch_runtime(
+    monkeypatch, lib, lambda fd: "drop" if fd == 2 else "pass"
+  )
+  res = _result(scn, ["lan", "wan"])
+  bundle._assert_sharing(lib, scn, {"lan": 1, "wan": 2}, res, "")
+  assert res.status == "not_shared"
+  assert not res.passed
+
+
+# --- declaration bookkeeping -----------------------------------------
+
+def test_declared_open_failure_is_as_expected() -> None:
+  scn = _isolation_scenario(open_finding="some-finding")
+  res = bundle.BundleResult(scenario=scn, status="aliased")
+  assert not res.passed
+  assert res.as_expected
+  assert not res.stale_declaration
+
+
+def test_declared_open_scenario_that_passes_is_stale() -> None:
+  scn = _isolation_scenario(open_finding="some-finding")
+  res = bundle.BundleResult(scenario=scn, status="isolated")
+  assert res.passed
+  assert res.stale_declaration
+  assert not res.as_expected
+
+
+def test_inconclusive_is_never_as_expected() -> None:
+  """An unproven assertion is not a result, declared or not."""
+  for finding in ("", "some-finding"):
+    scn = _isolation_scenario(open_finding=finding)
+    res = bundle.BundleResult(scenario=scn, status="inconclusive")
+    assert not res.as_expected
+
+
+# --- the scenario set ------------------------------------------------
+
+def test_scenario_ids_are_unique_and_resolvable() -> None:
+  ids = [s.id for s in bundle.SCENARIOS]
+  assert len(ids) == len(set(ids))
+  for scn in bundle.SCENARIOS:
+    assert bundle.by_id(scn.id) is scn
+  assert bundle.by_id("nope") is None
+
+
+def test_every_scenario_policy_declares_at_least_two_zones() -> None:
+  """A single-zone policy cannot exhibit a bundle-wide collision."""
+  for scn in bundle.SCENARIOS:
+    blocks = re.findall(r"^@xdp\(", scn.policy, re.M)
+    assert len(blocks) >= 2, scn.id
+
+
+def test_isolation_scenarios_name_a_drive_zone_in_their_policy() -> None:
+  for scn in bundle.SCENARIOS:
+    assert f"@xdp({scn.drive_zone})" in scn.policy, scn.id
+    if scn.asserts == "sharing":
+      assert f"@xdp({scn.probe_zone})" in scn.policy, scn.id
+      assert scn.probe_zone != scn.drive_zone, scn.id
+
+
+def test_isolation_scenarios_count_in_every_zone() -> None:
+  """Isolation is unobservable in a zone that has no counters.
+
+  A zone without a `count` action emits no `fwl_counters` map at all,
+  so a leak into it could never be seen and the scenario would report
+  `isolated` for the wrong reason.
+  """
+  for scn in bundle.SCENARIOS:
+    if scn.asserts != "isolation":
+      continue
+    for block in scn.policy.split("@xdp(")[1:]:
+      assert "count " in block, f"{scn.id}: a zone has no counters"
+
+
+def test_sharing_drive_zone_references_conntrack() -> None:
+  """A zone that never mentions conntrack creates no entries.
+
+  The emitter declares the map and emits the entry-creation snippet
+  only for a zone whose body reads `conntrack(pkt)`. A drive zone
+  without it allows the packet, writes nothing, and the probe then
+  reports NOT SHARED against a bundle that had nothing to share —
+  a scenario reporting its own defect as the compiler's. Cost one
+  measured run on deb-02 to find; pinned here so it stays found.
+  """
+  for scn in bundle.SCENARIOS:
+    if scn.asserts != "sharing":
+      continue
+    drive_block = scn.policy.split(f"@xdp({scn.drive_zone})")[1]
+    drive_block = drive_block.split("@xdp(")[0]
+    assert "conntrack(pkt)" in drive_block, scn.id
+
+
+def test_the_equal_slot_scenario_really_has_equal_slot_counts() -> None:
+  """The silent-aliasing case only arises when the counts match.
+
+  If this policy drifted into unequal counts the scenario would
+  quietly become a second copy of the load-failure case, and the
+  behavioural half — the half that matters — would stop being tested.
+  """
+  scn = bundle.by_id("counters_private_equal_slots")
+  counts = [
+    len(re.findall(r"^count ", block, re.M))
+    for block in scn.policy.split("@xdp(")[1:]
+  ]
+  assert len(counts) == 2
+  assert counts[0] == counts[1], counts
+
+
+def test_the_unequal_slot_scenario_really_has_unequal_counts() -> None:
+  scn = bundle.by_id("counters_private_unequal_slots")
+  counts = [
+    len(re.findall(r"^count ", block, re.M))
+    for block in scn.policy.split("@xdp(")[1:]
+  ]
+  assert len(counts) == 2
+  assert counts[0] != counts[1], counts
+
+
+# --- artifact handling -----------------------------------------------
+
+def test_counter_table_parses_the_emitters_comment_block() -> None:
+  src = (
+    "struct {} fwl_counters SEC(\".maps\");\n"
+    "// fwl_counter_table:\n"
+    "//   0\tlan_web\n"
+    "//   1\tlan_ssh\n"
+    "\nint fwl_prog(void) { return 2; }\n"
+  )
+  assert bundle.counter_table(src) == {0: "lan_web", 1: "lan_ssh"}
+
+
+def test_counter_table_is_empty_when_absent() -> None:
+  assert bundle.counter_table("int fwl_prog(void);") == {}
+
+
+def test_zone_private_rewrite_renames_only_private_maps() -> None:
+  """The control arm must not touch genuinely shared maps.
+
+  Renaming `conntrack` would make the control pass for the wrong
+  reason — it would isolate the state that is SUPPOSED to be shared.
+  """
+  src = (
+    "} fwl_counters SEC(\".maps\");\n"
+    "} fwl_rl_map_0 SEC(\".maps\");\n"
+    "} fwl_geoip_2 SEC(\".maps\");\n"
+    "} fwl_log_sample SEC(\".maps\");\n"
+    "} conntrack SEC(\".maps\");\n"
+    "} fwl_nat SEC(\".maps\");\n"
+    "} fwl_log_events SEC(\".maps\");\n"
+  )
+  out = bundle.zone_private_rewrite(src, "lan")
+  assert "fwl_counters_lan" in out
+  assert "fwl_rl_lan_0" in out
+  assert "fwl_geoip_lan_2" in out
+  assert "fwl_log_sample_lan" in out
+  assert "} conntrack SEC" in out
+  assert "} fwl_nat SEC" in out
+  assert "} fwl_log_events SEC" in out
+
+
+def test_zone_private_rewrite_is_idempotent_per_zone() -> None:
+  once = bundle.zone_private_rewrite("&fwl_counters, ", "lan")
+  assert "fwl_counters_lan" in once
+
+
+# --- the bundle mutation catalogue -----------------------------------
+
+def _fwl_package():
+  """Locate the fwl package, or None when it isn't checked out."""
+  import os
+  from pathlib import Path
+  env = os.environ.get("HONE_FWL_SRC")
+  cands = [Path(env) / "fwl"] if env else []
+  cands.append(Path(__file__).resolve().parents[2] / "f" / "fwl" / "fwl")
+  for cand in cands:
+    if (cand / "emitter.py").exists():
+      return cand
+  return None
+
+
+def test_bundle_mutation_ids_are_unique_and_resolvable() -> None:
+  ids = [m.id for m in bundle.BUNDLE_MUTATIONS]
+  assert len(ids) == len(set(ids))
+  for mut in bundle.BUNDLE_MUTATIONS:
+    assert bundle.mutation_by_id(mut.id) is mut
+  assert bundle.mutation_by_id("nope") is None
+
+
+def test_bundle_mutations_are_not_in_the_corpus_catalogue() -> None:
+  """Two instruments, two denominators; never one merged rate."""
+  from harness.selftest.mutations import CATALOGUE
+  corpus_ids = {m.id for m in CATALOGUE}
+  for mut in bundle.BUNDLE_MUTATIONS:
+    assert mut.id not in corpus_ids
+
+
+@pytest.mark.parametrize(
+  "mut", bundle.BUNDLE_MUTATIONS, ids=lambda m: m.id
+)
+def test_bundle_mutation_anchor_is_unique(mut) -> None:
+  """A stale anchor plants nothing and would score whatever baseline
+  scores — the exact confusion this harness exists to prevent."""
+  pkg = _fwl_package()
+  if pkg is None:
+    pytest.skip("fwl package not checked out beside f-hone")
+  body = (pkg / mut.target).read_text(encoding="utf-8")
+  assert body.count(mut.find) == 1, mut.id
+  assert mut.find != mut.replace
+
+
+def test_classify_ignores_scenarios_declared_open() -> None:
+  """A scenario that fails with and without the defect is no signal."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  declared = _isolation_scenario(id="d", open_finding="f")
+  res = bundle.classify_mutant(
+    mut, [bundle.BundleResult(scenario=declared, status="aliased")]
+  )
+  assert res.status == "no_live_scenario"
+  assert not res.as_expected
+
+
+def test_classify_detects_a_live_scenario_going_red() -> None:
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  live = _isolation_scenario(id="live")
+  declared = _isolation_scenario(id="d", open_finding="f")
+  res = bundle.classify_mutant(mut, [
+    bundle.BundleResult(scenario=declared, status="aliased"),
+    bundle.BundleResult(scenario=live, status="not_shared"),
+  ])
+  assert res.status == "detected"
+  assert "live=not_shared" in res.detail
+
+
+def test_classify_calls_a_surviving_mutation_undetected() -> None:
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  live = _isolation_scenario(id="live")
+  res = bundle.classify_mutant(
+    mut, [bundle.BundleResult(scenario=live, status="isolated")]
+  )
+  assert res.status == "undetected"
+  assert not res.as_expected
+
+
+def test_classify_keeps_inconclusive_out_of_both_answers() -> None:
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  live = _isolation_scenario(id="live")
+  res = bundle.classify_mutant(
+    mut, [bundle.BundleResult(scenario=live, status="inconclusive")]
+  )
+  assert res.status == "inconclusive"
+  assert not res.as_expected
+
+
+def test_classify_ignores_control_arms() -> None:
+  """A control arm is a diagnostic; it must not carry the verdict."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  live = _isolation_scenario(id="live")
+  res = bundle.classify_mutant(mut, [
+    bundle.BundleResult(scenario=live, status="isolated"),
+    bundle.BundleResult(
+      scenario=live, status="aliased", control=True
+    ),
+  ])
+  assert res.status == "undetected"
+
+
+# --- the packet builder ----------------------------------------------
+
+def test_tcp_frame_is_a_well_formed_ipv4_tcp_frame() -> None:
+  frame = bundle.tcp_frame(dst_port=80, syn=True)
+  assert len(frame) == 54
+  assert frame[12:14] == b"\x08\x00"
+  assert frame[14] == 0x45
+  assert frame[23] == 6  # IPPROTO_TCP
+  assert struct.unpack("!H", frame[36:38])[0] == 80
+  assert frame[47] & 0x02  # SYN
+
+
+def test_tcp_frame_ip_checksum_is_valid() -> None:
+  """A frame with a bad header checksum is a scenario that lies."""
+  frame = bundle.tcp_frame()
+  header = frame[14:34]
+  assert bundle._ip_checksum(header) == 0
+
+
+def test_tcp_frame_ack_only_has_no_syn() -> None:
+  frame = bundle.tcp_frame(syn=False, ack=True)
+  assert not frame[47] & 0x02
+  assert frame[47] & 0x10
+
+
+# --- the open-opts binding -------------------------------------------
+
+def test_open_opts_places_pin_root_where_libbpf_expects_it() -> None:
+  """`pin_root_path` is the field the whole module depends on.
+
+  It must sit at offset 24 of `struct bpf_object_open_opts` (after
+  sz, object_name, and a padded bool) and `sz` must cover it, or
+  libbpf silently ignores the pin root and every object gets its own
+  maps — which would make this check pass while testing nothing.
+  """
+  import ctypes
+  assert bundle._OpenOpts.pin_root_path.offset == 24
+  assert ctypes.sizeof(bundle._OpenOpts) >= 32
+
+
+def test_pass_statuses_are_the_only_passing_ones() -> None:
+  for status in ("aliased", "not_shared", "load_failed",
+                 "inconclusive", "unavailable"):
+    assert status not in bundle.PASS_STATUSES

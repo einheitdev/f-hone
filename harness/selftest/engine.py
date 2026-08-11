@@ -211,7 +211,7 @@ def _unobservable_tally(verdict: CorpusVerdict) -> int:
   return n
 
 
-def _make_shim(root: Path, mutant: Path, python: str) -> Path:
+def make_shim(root: Path, mutant: Path, python: str) -> Path:
   """Write an executable `fwl` shim bound to the mutant tree.
 
   Lives in its own bin/ dir: the shim is named `fwl` and the package
@@ -225,7 +225,7 @@ def _make_shim(root: Path, mutant: Path, python: str) -> Path:
   return shim
 
 
-def _apply(package_dir: Path, mut: Mutation) -> str | None:
+def apply_mutation(package_dir: Path, mut: Mutation) -> str | None:
   """Apply one mutation in place. Returns an error string on refusal."""
   target = package_dir / mut.target
   if not target.exists():
@@ -315,7 +315,7 @@ def run_selftest(
     base_root = Path(tmp) / "baseline"
     base_root.mkdir()
     shutil.copytree(package_dir, base_root / "fwl")
-    base_shim = _make_shim(base_root, base_root, python)
+    base_shim = make_shim(base_root, base_root, python)
     base_verdict = run_corpora(str(base_shim), roots, timeout=timeout)
 
   bpf_ran, bpf_skipped = _bpf_tally(base_verdict)
@@ -395,14 +395,14 @@ def _run_one(
     mutant_pkg = root / "fwl"
     shutil.copytree(package_dir, mutant_pkg)
 
-    refusal = _apply(mutant_pkg, mut)
+    refusal = apply_mutation(mutant_pkg, mut)
     if refusal:
       return MutantResult(
         mutation=mut, status="not_applied", detail=refusal,
         seconds=time.monotonic() - started, covering_cases=covering,
       )
 
-    shim = _make_shim(root, root, python)
+    shim = make_shim(root, root, python)
     try:
       verdict = run_corpora(str(shim), roots, timeout=timeout)
     except subprocess.TimeoutExpired:
