@@ -108,7 +108,7 @@ def test_malformed_frontmatter_does_not_raise(tmp_path) -> None:
 
 
 def test_theory_round_trips_and_is_searchable(tmp_path) -> None:
-  path = write_theory(
+  path, _ = write_theory(
     tmp_path,
     TheoryDraft(
       title="Split pipeline drops VLAN tag",
@@ -127,13 +127,13 @@ def test_theory_round_trips_and_is_searchable(tmp_path) -> None:
 
 def test_theory_update_preserves_created_date(tmp_path) -> None:
   """`created` is how the next hunt sees how long a theory has been open."""
-  first = write_theory(
+  first, _ = write_theory(
     tmp_path,
     TheoryDraft(title="T", hypothesis="H"),
     today=date(2026, 8, 1),
   )
   doc_id = f"theory/{first.stem}"
-  second = write_theory(
+  second, _ = write_theory(
     tmp_path,
     TheoryDraft(title="T", hypothesis="H", status="refuted", outcome="No."),
     doc_id=doc_id, today=date(2026, 8, 11),

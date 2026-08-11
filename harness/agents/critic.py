@@ -19,9 +19,9 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from claude_code_sdk import (
+from claude_agent_sdk import (
   AssistantMessage,
-  ClaudeCodeOptions,
+  ClaudeAgentOptions,
   ResultMessage,
   TextBlock,
   query,
@@ -151,7 +151,7 @@ async def self_critique(
   expected_path = meta_dir / f"{today}-critique.md"
   catalog = _summarize_kb(kb_root)
 
-  options = ClaudeCodeOptions(
+  options = ClaudeAgentOptions(
     system_prompt=_SYSTEM_PROMPT,
     model=model,
     max_turns=max_turns,

@@ -85,8 +85,16 @@ def theory_path(kb_root: Path, doc_id: str) -> Path:
 def write_theory(
   kb_root: Path, draft: TheoryDraft, *, doc_id: str | None = None,
   today: date | None = None,
-) -> Path:
-  """Create or overwrite a theory document. Returns the path written.
+) -> tuple[Path, bool]:
+  """Create or overwrite a theory document.
+
+  Returns:
+    (path, created) — `created` is False when an existing document at
+    that path was overwritten. The caller needs this: a hunt that mints
+    a new theory whose slug collides with an existing one silently
+    destroys the earlier one, and neither the agent nor the operator
+    can tell from a response that says only "Recorded". Distinguishing
+    the two is what makes an accidental clobber visible.
 
   Args:
     kb_root: Knowledge-base root.
@@ -107,6 +115,7 @@ def write_theory(
 
   path = theory_path(kb_root, doc_id)
   path.parent.mkdir(parents=True, exist_ok=True)
+  is_new = not path.exists()
 
   # Preserve the original creation date when updating an existing theory:
   # `created` is what tells the next reader how long this has been open.
@@ -134,4 +143,4 @@ def write_theory(
     ),
     encoding="utf-8",
   )
-  return path
+  return path, is_new

@@ -306,7 +306,24 @@ def hunt(
     f"\n[bold]hunt complete[/bold]  turns={result.turns}  "
     f"cost=${result.total_cost_usd:.4f}  "
     f"prior_context={result.context_items}"
+    + ("  (turn budget reached)" if result.hit_turn_limit else "")
   )
+  # Whether the memory loop actually engaged is the one thing a hunt
+  # cannot be trusted to self-report: the first real run called the
+  # read tools and never once called record_theory, and nothing in the
+  # output said so. Count it here instead of hoping someone re-reads a
+  # 700-line transcript.
+  kb = result.kb_calls
+  if kb:
+    _console.print(
+      "  kb tools: "
+      + ", ".join(f"{name}={n}" for name, n in sorted(kb.items()))
+    )
+  if not kb.get("record_theory"):
+    _console.print(
+      "  [red]no theory recorded[/red] — this hunt leaves the next one "
+      "exactly where it started. The memory loop did not close."
+    )
 
 
 @main.command()

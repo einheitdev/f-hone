@@ -8,7 +8,13 @@ version = "0.1.0"
 description = "Adversarial AI security harness for FWL programs"
 requires-python = ">=3.11"
 dependencies = [
-  "claude-code-sdk>=0.0.25",
+  # The maintained successor to claude-code-sdk, which is frozen at 0.0.25
+  # and whose in-process MCP server no longer connects to a current Claude
+  # Code CLI. See harness/agents/pod.py for the full diagnosis. This
+  # package also constrains `mcp<2` itself — the old one did not, so a
+  # fresh install resolved to mcp 2.x and broke the kb tools before a
+  # single turn ran. Do not re-pin mcp here; let the SDK own it.
+  "claude-agent-sdk>=0.2",
   "pyyaml>=6.0",
   "click>=8.0",
   "rich>=13.0",

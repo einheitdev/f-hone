@@ -19,7 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from claude_code_sdk import create_sdk_mcp_server, tool
+from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from .index import KnowledgeIndex
 from .theories import STATUSES, TheoryDraft, write_theory
@@ -39,7 +39,7 @@ def build_server(kb_root: Path):
     kb_root: Knowledge-base root directory.
 
   Returns:
-    An McpSdkServerConfig ready to pass in `ClaudeCodeOptions.mcp_servers`.
+    An McpSdkServerConfig ready to pass in `ClaudeAgentOptions.mcp_servers`.
   """
   # Built once per hunt: the index is a few hundred short documents, and a
   # stable snapshot keeps results consistent across a single investigation.
@@ -125,44 +125,7 @@ def build_server(kb_root: Path):
     },
   )
   async def record_theory(args: dict[str, Any]) -> dict[str, Any]:
-    status = str(args.get("status") or "open")
-    if status not in STATUSES:
-      return _text(
-        f"status must be one of {', '.join(STATUSES)} (got {status!r})"
-      )
-    title = str(args.get("title") or "").strip()
-    hypothesis = str(args.get("hypothesis") or "").strip()
-    if not title or not hypothesis:
-      return _text("Both title and hypothesis are required.")
-
-    def _csv(key: str) -> tuple[str, ...]:
-      raw = str(args.get(key) or "").strip()
-      return tuple(p.strip() for p in raw.split(",") if p.strip())
-
-    draft = TheoryDraft(
-      title=title,
-      hypothesis=hypothesis,
-      surface=str(args.get("surface") or "unknown"),
-      rationale=str(args.get("rationale") or "(not stated)"),
-      falsification=str(args.get("falsification") or "(not stated)"),
-      outcome=str(args.get("outcome") or "(open — not yet tested)"),
-      status=status,
-      tests=_csv("tests"),
-      evidence=_csv("evidence"),
-    )
-    try:
-      path = write_theory(
-        kb_root, draft, doc_id=(args.get("doc_id") or None)
-      )
-    except (OSError, ValueError) as exc:
-      return _text(f"Could not write theory: {exc}")
-
-    # Make it findable immediately, without rebuilding the whole index.
-    from .index import _parse  # noqa: PLC0415 - local to avoid public export
-    fresh = _parse(path, "theory")
-    if fresh is not None:
-      index.docs = [d for d in index.docs if d.path != path] + [fresh]
-    return _text(f"Recorded {path} (status={status}).")
+    return apply_record_theory(kb_root, args, index=index)
 
   return create_sdk_mcp_server(
     name=SERVER_NAME,
@@ -172,7 +135,7 @@ def build_server(kb_root: Path):
 
 
 def tool_names(server_key: str = SERVER_NAME) -> list[str]:
-  """Fully-qualified tool names for `ClaudeCodeOptions.allowed_tools`.
+  """Fully-qualified tool names for `ClaudeAgentOptions.allowed_tools`.
 
   Claude Code namespaces MCP tools as `mcp__<server key>__<tool>`, where the
   server key is the dict key under `mcp_servers` — not the server's own
@@ -182,3 +145,73 @@ def tool_names(server_key: str = SERVER_NAME) -> list[str]:
     f"mcp__{server_key}__{name}"
     for name in ("search", "read", "theories", "record_theory")
   ]
+
+
+def apply_record_theory(
+  kb_root: Path, args: dict[str, Any], *, index=None
+) -> dict[str, Any]:
+  """Validate and persist one theory; return the MCP tool result.
+
+  Split out of the tool closure so it can be tested directly. Reaching
+  into a built MCP server to find the registered coroutine means the
+  test breaks whenever the SDK reorganises its internals — and this
+  logic (which response the agent gets back) is exactly the part that
+  needs to stay covered.
+  """
+  status = str(args.get("status") or "open")
+  if status not in STATUSES:
+    return _text(
+      f"status must be one of {', '.join(STATUSES)} (got {status!r})"
+    )
+  title = str(args.get("title") or "").strip()
+  hypothesis = str(args.get("hypothesis") or "").strip()
+  if not title or not hypothesis:
+    return _text("Both title and hypothesis are required.")
+
+  def _csv(key: str) -> tuple[str, ...]:
+    raw = str(args.get(key) or "").strip()
+    return tuple(p.strip() for p in raw.split(",") if p.strip())
+
+  draft = TheoryDraft(
+    title=title,
+    hypothesis=hypothesis,
+    surface=str(args.get("surface") or "unknown"),
+    rationale=str(args.get("rationale") or "(not stated)"),
+    falsification=str(args.get("falsification") or "(not stated)"),
+    outcome=str(args.get("outcome") or "(open — not yet tested)"),
+    status=status,
+    tests=_csv("tests"),
+    evidence=_csv("evidence"),
+  )
+  requested_id = args.get("doc_id") or None
+  try:
+    path, is_new = write_theory(kb_root, draft, doc_id=requested_id)
+  except (OSError, ValueError) as exc:
+    return _text(f"Could not write theory: {exc}")
+
+  # Make it findable immediately, without rebuilding the whole index.
+  if index is not None:
+    from .index import _parse  # noqa: PLC0415 - local, not a public export
+    fresh = _parse(path, "theory")
+    if fresh is not None:
+      index.docs = [d for d in index.docs if d.path != path] + [fresh]
+
+  doc_id = f"theory/{path.stem}"
+  if is_new:
+    return _text(
+      f"Created {doc_id} (status={status}). Pass this doc_id to "
+      "record_theory again when you have evidence, so the outcome "
+      "lands on this theory instead of creating a second one."
+    )
+  if requested_id:
+    return _text(f"Updated {doc_id} (status={status}).")
+  # No doc_id given, yet a document was already there: the minted id
+  # collided with an existing theory and its contents have just been
+  # replaced. Silence here is how a hunt loses work it thinks it saved.
+  return _text(
+    f"OVERWROTE the existing theory {doc_id} (status={status}). No "
+    "doc_id was given, so the id was minted from the title and it "
+    "matched a theory that already existed. If you meant to record a "
+    "DIFFERENT hypothesis, re-record it under a distinct title — the "
+    "previous contents of this document are gone."
+  )
