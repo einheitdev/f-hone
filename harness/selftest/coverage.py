@@ -162,10 +162,23 @@ class CorpusCoverage:
   cases: int = 0
   unparsed: list[str] = field(default_factory=list)
   counts: dict[str, int] = field(default_factory=dict)
+  # One frozenset of feature names per parsed case. Kept so callers can
+  # ask conjunction questions — "how many cases exercise conntrack AND
+  # span more than one packet?" — which is the shape every
+  # write-observability question takes: a write is only visible to a
+  # case that both performs it and has somewhere to see it.
+  case_features: list[frozenset] = field(default_factory=list)
 
   def count(self, feature: str) -> int:
     """Cases exercising `feature` (0 for an unknown feature name)."""
     return self.counts.get(feature, 0)
+
+  def count_all(self, features) -> int:
+    """Cases exercising EVERY named feature at once."""
+    wanted = frozenset(features)
+    if not wanted:
+      return self.cases
+    return sum(1 for got in self.case_features if wanted <= got)
 
   def missing(self) -> list[str]:
     """Features no case in the corpus exercises."""
@@ -193,6 +206,7 @@ def scan(roots: Sequence[Path] | Path) -> CorpusCoverage:
       cov.unparsed.append(str(path))
       continue
     cov.cases += 1
+    present = set()
     for name, (_, probe) in FEATURES.items():
       try:
         hit = bool(probe(doc, raw))
@@ -200,6 +214,8 @@ def scan(roots: Sequence[Path] | Path) -> CorpusCoverage:
         hit = False
       if hit:
         cov.counts[name] += 1
+        present.add(name)
+    cov.case_features.append(frozenset(present))
   return cov
 
 

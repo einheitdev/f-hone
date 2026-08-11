@@ -222,9 +222,57 @@ def _symmetric_tuple() -> Iterator[Candidate]:
       )
 
 
+_EXPLICIT_DROP_FW = """\
+@xdp(eth0)
+allow if conntrack(pkt).state == established
+drop if pkt.proto == tcp and pkt.dst_port == {blocked}
+allow if pkt.proto == tcp and pkt.tcp.syn
+default drop
+"""
+
+
+def _explicit_drop_creates_nothing() -> Iterator[Candidate]:
+  """A packet dropped by an explicit `drop if` rule creates no entry.
+
+  Distinct from `_dropped_packet_creates_nothing`, which drops via
+  `default drop`. The emitter gates conntrack creation in two separate
+  places — once per rule and once on the default action — so a defect
+  in the rule-level gate is invisible to any case whose drop comes
+  from the default. That is not hypothetical: a planted defect that
+  created an entry on every rule action survived 25 lifecycle cases
+  for exactly this reason, because all of them dropped via `default`.
+
+  If the rejected SYN wrongly opens a flow, its reply matches the
+  entry on the reverse tuple, reads ESTABLISHED, and is allowed by the
+  first rule — a connection the policy refused has whitelisted itself.
+  """
+  for i, client in enumerate(_CLIENTS):
+    for j, server in enumerate(_SERVERS):
+      sport = _EPHEMERAL[(3 * i + j) % len(_EPHEMERAL)]
+      blocked = _SERVICES[(i + j) % len(_SERVICES)]
+      fw = _EXPLICIT_DROP_FW.format(blocked=blocked)
+      out = (f'src_ip="{client}", dst_ip="{server}", '
+             f'src_port={sport}, dst_port={blocked}')
+      back = (f'src_ip="{server}", dst_ip="{client}", '
+              f'src_port={blocked}, dst_port={sport}')
+      yield _sequence(
+        f"ct explicit drop creates nothing {client} {sport} {server} "
+        f"{blocked}",
+        fw,
+        [
+          ("syn to a blocked port — dropped by an explicit rule",
+           f"tcp({out}, syn=true)", "drop"),
+          ("its reply must NOT read established",
+           f"tcp({back}, ack=true)", "drop"),
+        ],
+        ["conntrack", "creation", "security", "explicit-drop"],
+      )
+
+
 FAMILIES = (
   _tcp_handshake, _udp_query_reply, _bare_ack_is_invalid,
   _dropped_packet_creates_nothing, _symmetric_tuple,
+  _explicit_drop_creates_nothing,
 )
 
 

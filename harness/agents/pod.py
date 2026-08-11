@@ -85,21 +85,6 @@ The implementation is at ../f/fwl/fwl/. Read it. Look for thin
 abstractions, recent fixes, places where parser/analyzer/interpreter/
 emitter make independent decisions that could drift.
 
-THE ONE RULE THAT IS NOT OPTIONAL: every hypothesis you test must be
-written down with `mcp__kb__record_theory` BEFORE you test it, and
-updated with its outcome after. Not a summary at the end — a call to
-the tool, before the first command you run against that idea, and
-another when you know the answer.
-
-This is the entire mechanism by which hunts compound. A hunt that
-tests six ideas and records none of them leaves the next hunt exactly
-where this one started, and the six ideas get re-derived from scratch
-forever. Recording a REFUTED theory is worth as much as a confirmed
-one: it is what stops the next hunt from spending its budget on
-ground you already cleared. If you finish a hunt with no theories
-recorded, the hunt failed at its primary job no matter what else you
-found.
-
 You have knowledge-base tools:
 
   mcp__kb__search <query>          prior findings/misses/patterns/theories
@@ -283,7 +268,68 @@ def _load_focus_prompt(focus: str | None) -> str:
     raise FileNotFoundError(
       f"unknown hunt focus '{focus}' (no {path.name} in prompts/)"
     )
-  return "\n\n## Hunt Focus\n\n" + path.read_text(encoding="utf-8")
+  return (
+    "# SCOPE OF THIS HUNT\n\nThis hunt is scoped to one bug class.\n"
+    "Work inside it: your theories and test cases should be about\n"
+    "this, and if you find yourself drifting to another surface, say\n"
+    "so explicitly and come back. Everything after this section is\n"
+    "general method, not a competing set of targets.\n\n"
+    + path.read_text(encoding="utf-8")
+    + "\n\n---\n\n"
+  )
+
+
+_RECORDING_RULE = """\
+# THE ONE RULE THAT IS NOT OPTIONAL
+
+Every hypothesis you test must be written down with
+`mcp__kb__record_theory` BEFORE you test it, and updated with its
+outcome after. Not a summary at the end — a call to the tool, before
+the first command you run against that idea, and another when you know
+the answer.
+
+This is the entire mechanism by which hunts compound. A hunt that tests
+six ideas and records none of them leaves the next hunt exactly where
+this one started, and the six ideas get re-derived from scratch
+forever. Recording a REFUTED theory is worth as much as a confirmed
+one: it is what stops the next hunt spending its budget on ground you
+already cleared. If you finish with no theories recorded, the hunt
+failed at its primary job no matter what else you found.
+
+---
+
+"""
+
+
+def build_system_prompt(focus: str | None, prior_items: list[dict]) -> str:
+  """Assemble the hunt's system prompt.
+
+  Split out of `hunt()` so the assembly is testable without launching
+  an agent — in particular that a `--focus` actually reaches the model.
+  A focus that silently failed to apply would be indistinguishable
+  from one the model ignored, and the two need very different fixes.
+
+  The focus goes FIRST, ahead of the general instructions. Appended at
+  the end it read as an afterthought sandwiched between the workflow
+  and the prior-knowledge dump; leading with it makes it the scope of
+  the hunt rather than a hint about it.
+  """
+  focus_block = _load_focus_prompt(focus)
+  # Recording rule first, scope second, method third. Ordering is not
+  # cosmetic here: when the focus block was hoisted to the top it
+  # pushed this rule 44% of the way into the prompt, and the very next
+  # hunt recorded zero theories after four consecutive hunts that had
+  # recorded some. Both need to be near the top, and of the two this
+  # is the one whose absence silently costs the next hunt its
+  # inheritance.
+  return (
+    _RECORDING_RULE
+    + focus_block
+    + _HUNT_SYSTEM_PROMPT
+    + _oracle_availability_note()
+    + "\n\n## Prior Knowledge\n\n"
+    + _format_context(prior_items)
+  )
 
 
 async def hunt(
@@ -339,12 +385,7 @@ async def hunt(
     except Exception as exc:  # noqa: BLE001 — retrieval is best-effort
       print(f"[warn] Solr retrieval failed, hunting blind: {exc}")
 
-  context_block = _format_context(prior_items)
-  full_system = (
-    _HUNT_SYSTEM_PROMPT + _load_focus_prompt(focus)
-    + _oracle_availability_note()
-    + "\n\n## Prior Knowledge\n\n" + context_block
-  )
+  full_system = build_system_prompt(focus, prior_items)
 
   # Capture the claude CLI's own stderr to a sibling log so the next
   # mid-stream subprocess crash produces a real diagnostic instead of

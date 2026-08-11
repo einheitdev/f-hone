@@ -276,15 +276,39 @@ CATALOGUE: tuple[Mutation, ...] = (
     oracle="bpf",
     requires="vlan",
   ),
+  # Predicted by `hone write-coverage`, not by intuition: the sweep
+  # reported rate_limit_bucket as the only write with a reader that no
+  # case spans (18 cases use rate_limit, 0 span write -> read). Every
+  # rate_limit case pre-seeds `state.rate_limit` and reads the seed
+  # back on a single packet, so the bucket UPDATE has never been
+  # exercised.
   Mutation(
-    id="conntrack_created_as_invalid",
-    description="new conntrack entries are written with state=3 "
-                "(INVALID) instead of 1 (ESTABLISHED)",
+    id="rate_limit_bucket_never_increments",
+    description="the rate_limit bucket is written back unchanged, so "
+                "a flow never accumulates and the limit never trips",
     target="emitter.py",
-    find=' .packets = 1, .state = 1,\\n"',
-    replace=' .packets = 1, .state = 3,\\n"',
+    # Built by concatenation, not a triple-quote: this is verbatim
+    # emitter source and the first line is over 80 columns there. The
+    # trailing gate lines disambiguate it from the byte-identical
+    # opening of the side-effect emitter.
+    find=(
+      "    struct fwl_rl_state new_st = "
+      "{{ .ts = cur_ts, .count = cur + 1 }};\n"
+      "    int upd_rc = bpf_map_update_elem(\n"
+      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "    if (cur >= {mod.threshold}) {{\n"
+      "      {ct_create}return {ret};"
+    ),
+    replace=(
+      "    struct fwl_rl_state new_st = "
+      "{{ .ts = cur_ts, .count = cur }};\n"
+      "    int upd_rc = bpf_map_update_elem(\n"
+      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "    if (cur >= {mod.threshold}) {{\n"
+      "      {ct_create}return {ret};"
+    ),
     oracle="bpf",
-    requires="conntrack",
+    requires="rate_limit",
   ),
   Mutation(
     id="interpreter_dnat_keeps_port",

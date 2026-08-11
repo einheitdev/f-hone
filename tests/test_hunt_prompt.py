@@ -1,0 +1,80 @@
+"""The hunt's system prompt must actually contain what it claims to.
+
+`--focus` was reported as "does not steer the surface" on the strength
+of one hunt drifting off-topic. That conclusion was wrong twice over:
+the prompt did reach the model, and the focus it named
+(`conntrack-poisoning`) is itself written almost entirely about NAT
+mapping poisoning — so the "drift" was the focus working as written.
+
+A knob that silently does nothing and a knob whose content is wrong
+need opposite fixes, and nothing distinguished them. These tests pin
+the mechanical half so only the content question is ever left open.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from harness.agents import pod
+
+_PROMPT_DIR = Path(pod.__file__).parent / "prompts"
+_FOCUSES = sorted(p.stem for p in _PROMPT_DIR.glob("*.md"))
+
+
+def test_there_is_at_least_one_focus():
+  assert _FOCUSES, "no focus prompts on disk"
+
+
+@pytest.mark.parametrize("focus", _FOCUSES)
+def test_focus_text_reaches_the_system_prompt(focus):
+  """Every line of the focus file must be in the assembled prompt."""
+  body = (_PROMPT_DIR / f"{focus}.md").read_text(encoding="utf-8")
+  prompt = pod.build_system_prompt(focus, [])
+  missing = [
+    line for line in body.splitlines()
+    if line.strip() and line not in prompt
+  ]
+  assert not missing, f"{focus}: {len(missing)} line(s) dropped"
+
+
+@pytest.mark.parametrize("focus", _FOCUSES)
+def test_focus_leads_the_prompt(focus):
+  """Scope first, general method after.
+
+  Appended at the end the focus sat between the workflow and the
+  prior-knowledge dump, reading as an afterthought.
+  """
+  prompt = pod.build_system_prompt(focus, [])
+  assert prompt.startswith("# THE ONE RULE THAT IS NOT OPTIONAL")
+  assert prompt.index("SCOPE OF THIS HUNT") < prompt.index("Workflow")
+
+
+def test_recording_rule_leads_every_prompt():
+  """It slipped to 44% in when the focus block was hoisted, and the
+  next hunt recorded zero theories."""
+  for focus in [None, *_FOCUSES]:
+    prompt = pod.build_system_prompt(focus, [])
+    assert prompt.startswith("# THE ONE RULE THAT IS NOT OPTIONAL"), focus
+    assert prompt.index("record_theory") < len(prompt) // 5, (
+      f"{focus}: recording rule buried"
+    )
+
+
+def test_no_focus_still_builds_a_usable_prompt():
+  prompt = pod.build_system_prompt(None, [])
+  assert "SCOPE OF THIS HUNT" not in prompt
+  assert "Prior Knowledge" in prompt
+  assert "ORACLE STATUS" in prompt
+
+
+def test_unknown_focus_fails_loudly():
+  """Silently hunting unfocused would look like a focused hunt that
+  found nothing."""
+  with pytest.raises(FileNotFoundError):
+    pod.build_system_prompt("no-such-focus", [])
+
+
+def test_oracle_status_is_always_stated():
+  prompt = pod.build_system_prompt(None, [])
+  assert "ORACLE STATUS" in prompt

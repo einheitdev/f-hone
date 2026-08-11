@@ -30,6 +30,7 @@ from .kb import STATUSES, KnowledgeIndex
 from .reporting.console import format_corpus_results
 from .selftest import CATALOGUE, by_id, run_selftest
 from .selftest import coverage as selftest_coverage
+from .selftest import writes as selftest_writes
 from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
 from .soak.report import build_digest, mail_digest
@@ -1120,6 +1121,77 @@ def corpus_coverage(corpus: tuple[Path, ...]) -> None:
     )
     for path in cov.unparsed[:10]:
       _console.print(f"    {path}")
+
+
+@main.command("write-coverage")
+@click.option(
+  "--corpus", type=click.Path(exists=True, path_type=Path),
+  required=True, multiple=True,
+  help="Corpus directory to sweep. Repeatable.",
+)
+def write_coverage(corpus: tuple[Path, ...]) -> None:
+  """Which state the program WRITES, and whether any case sees it.
+
+  Two survivors in a row came from one blind spot — the corpus tests
+  what a construct reads and not what it writes — found by intuition
+  both times. This is that hypothesis made systematic: every piece of
+  state the emitted program mutates, and whether a case exists that
+  spans the write and the read of it.
+
+  UNOBSERVED rows are where to plant the next mutation, and it should
+  survive. DEAD rows are where NOT to: nothing reads that state back,
+  so a mutation there is an equivalent program and an undetected
+  result says nothing about the corpus.
+  """
+  rows = selftest_writes.sweep(list(corpus))
+  cov = selftest_coverage.scan(list(corpus))
+  _console.print(
+    f"\n[bold]write coverage[/bold]  {cov.cases} case(s) across "
+    f"{len(corpus)} root(s)\n"
+  )
+  colours = {
+    "COVERED": "green", "UNOBSERVED": "red bold", "DEAD": "yellow",
+  }
+  for row in rows:
+    colour = colours[row.verdict]
+    _console.print(
+      f"  [{colour}]{row.verdict:<11}[/{colour}] {row.site.name:<30} "
+      f"uses={row.using_cases:<4} observes={row.observing_cases}"
+    )
+    _console.print(f"      writes: {row.site.writes}")
+    if row.site.read_back_by:
+      _console.print(f"      read by: {row.site.read_back_by}")
+    else:
+      _console.print(
+        "      [yellow]nothing reads this back[/yellow] — a mutation "
+        "here would be an equivalent program, not a defect"
+      )
+    if row.site.mutations:
+      _console.print(
+        f"      mutations: {', '.join(row.site.mutations)}"
+      )
+    _console.print("")
+
+  gaps = [r for r in rows if r.verdict == "UNOBSERVED"]
+  if gaps:
+    _console.print(
+      f"[red bold]{len(gaps)} write(s) nothing observes[/red bold] — "
+      "each is a place a planted defect should survive:"
+    )
+    for row in gaps:
+      have = "has a mutation" if row.site.mutations else "NO MUTATION YET"
+      _console.print(f"    {row.site.name}  ({have})")
+  else:
+    _console.print(
+      "[green]Every write with a reader is spanned by some case."
+      "[/green]"
+    )
+  dead = [r for r in rows if r.verdict == "DEAD"]
+  if dead:
+    _console.print(
+      f"\n[yellow]{len(dead)} dead write(s)[/yellow] — do not plant "
+      f"mutations here: {', '.join(r.site.name for r in dead)}"
+    )
 
 
 @main.command("corpus-mint")
