@@ -1,0 +1,183 @@
+"""In-process MCP server exposing the knowledge base to the hunt agent.
+
+Before this, prior knowledge reached the agent one way: a Solr query fired
+once, before the hunt started, its results pasted into the system prompt. The
+agent could not search again. If a hypothesis formed on turn 40 needed to
+know whether it had been tried before, there was no way to ask.
+
+These tools make the kb interactive. The agent searches when it has a
+question, reads the document it found, lists what is still open, and records
+its own theories as it goes — so the next hunt inherits the reasoning rather
+than the conclusions alone.
+
+Runs in-process (no subprocess, no IPC): tools close over a KnowledgeIndex
+built at hunt start. Tool names reach the model namespaced by the server key
+the hunt registers this under — see `pod.py` for the allowed_tools wiring.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from claude_code_sdk import create_sdk_mcp_server, tool
+
+from .index import KnowledgeIndex
+from .theories import STATUSES, TheoryDraft, write_theory
+
+SERVER_NAME = "kb"
+
+
+def _text(body: str) -> dict[str, Any]:
+  """Wrap a string in the MCP tool-result envelope."""
+  return {"content": [{"type": "text", "text": body}]}
+
+
+def build_server(kb_root: Path):
+  """Create the kb MCP server bound to one knowledge base.
+
+  Args:
+    kb_root: Knowledge-base root directory.
+
+  Returns:
+    An McpSdkServerConfig ready to pass in `ClaudeCodeOptions.mcp_servers`.
+  """
+  # Built once per hunt: the index is a few hundred short documents, and a
+  # stable snapshot keeps results consistent across a single investigation.
+  # Theories the agent writes mid-hunt are appended to the live index below
+  # so it can immediately find what it just recorded.
+  index = KnowledgeIndex.load(kb_root)
+
+  @tool(
+    "search",
+    "Search the knowledge base (findings, misses, patterns, theories) by "
+    "keyword. Use this BEFORE forming a hypothesis to check whether it has "
+    "already been investigated, and whenever you want prior work on a "
+    "surface. Optional kind: finding|miss|pattern|theory. Optional status: "
+    "e.g. open, fixed, confirmed, refuted.",
+    {"query": str, "kind": str, "status": str, "limit": int},
+  )
+  async def search(args: dict[str, Any]) -> dict[str, Any]:
+    hits = index.search(
+      str(args.get("query", "")),
+      limit=int(args.get("limit") or 10),
+      kind=(args.get("kind") or None),
+      status=(args.get("status") or None),
+    )
+    if not hits:
+      return _text("No matching documents.")
+    lines = []
+    for hit in hits:
+      doc = hit.doc
+      lines.append(
+        f"[{doc.kind}] {doc.doc_id}"
+        f"{' (' + doc.status + ')' if doc.status else ''}\n"
+        f"  path: {doc.rel_path}\n"
+        f"  {doc.excerpt(300)}"
+      )
+    return _text("\n\n".join(lines))
+
+  @tool(
+    "read",
+    "Read one knowledge-base document in full, by its id (as returned by "
+    "kb search) or its filename stem.",
+    {"doc_id": str},
+  )
+  async def read(args: dict[str, Any]) -> dict[str, Any]:
+    doc = index.get(str(args.get("doc_id", "")))
+    if doc is None:
+      return _text(
+        f"No document {args.get('doc_id')!r}. Use search to find one."
+      )
+    return _text(f"# {doc.doc_id}\npath: {doc.rel_path}\n\n{doc.body}")
+
+  @tool(
+    "theories",
+    "List recorded theories, newest first. Pass status=open to see "
+    "hypotheses a previous hunt left unfinished — continuing one of those "
+    "is usually more valuable than inventing a fresh hypothesis. "
+    "status=refuted shows ideas already ruled out; do not re-test them.",
+    {"status": str, "limit": int},
+  )
+  async def theories(args: dict[str, Any]) -> dict[str, Any]:
+    status = args.get("status") or None
+    docs = index.by_kind("theory", status=status)[: int(args.get("limit") or 20)]
+    if not docs:
+      return _text(
+        f"No theories recorded{' with status ' + status if status else ''}."
+      )
+    return _text("\n\n".join(
+      f"{d.doc_id} [{d.status or 'unknown'}]\n  {d.title}\n  {d.excerpt(200)}"
+      for d in docs
+    ))
+
+  @tool(
+    "record_theory",
+    "Record a hypothesis, or update one you have been testing. Write the "
+    "theory BEFORE testing it (status=open), then call again with the same "
+    "doc_id and status=confirmed or refuted once you have evidence. A "
+    "refuted theory is a real result — it stops the next hunt wasting its "
+    "budget on the same idea.",
+    {
+      "title": str, "hypothesis": str, "surface": str, "rationale": str,
+      "falsification": str, "outcome": str, "status": str, "doc_id": str,
+      "tests": str, "evidence": str,
+    },
+  )
+  async def record_theory(args: dict[str, Any]) -> dict[str, Any]:
+    status = str(args.get("status") or "open")
+    if status not in STATUSES:
+      return _text(
+        f"status must be one of {', '.join(STATUSES)} (got {status!r})"
+      )
+    title = str(args.get("title") or "").strip()
+    hypothesis = str(args.get("hypothesis") or "").strip()
+    if not title or not hypothesis:
+      return _text("Both title and hypothesis are required.")
+
+    def _csv(key: str) -> tuple[str, ...]:
+      raw = str(args.get(key) or "").strip()
+      return tuple(p.strip() for p in raw.split(",") if p.strip())
+
+    draft = TheoryDraft(
+      title=title,
+      hypothesis=hypothesis,
+      surface=str(args.get("surface") or "unknown"),
+      rationale=str(args.get("rationale") or "(not stated)"),
+      falsification=str(args.get("falsification") or "(not stated)"),
+      outcome=str(args.get("outcome") or "(open — not yet tested)"),
+      status=status,
+      tests=_csv("tests"),
+      evidence=_csv("evidence"),
+    )
+    try:
+      path = write_theory(
+        kb_root, draft, doc_id=(args.get("doc_id") or None)
+      )
+    except (OSError, ValueError) as exc:
+      return _text(f"Could not write theory: {exc}")
+
+    # Make it findable immediately, without rebuilding the whole index.
+    from .index import _parse  # noqa: PLC0415 - local to avoid public export
+    fresh = _parse(path, "theory")
+    if fresh is not None:
+      index.docs = [d for d in index.docs if d.path != path] + [fresh]
+    return _text(f"Recorded {path} (status={status}).")
+
+  return create_sdk_mcp_server(
+    name=SERVER_NAME,
+    version="1.0.0",
+    tools=[search, read, theories, record_theory],
+  )
+
+
+def tool_names(server_key: str = SERVER_NAME) -> list[str]:
+  """Fully-qualified tool names for `ClaudeCodeOptions.allowed_tools`.
+
+  Claude Code namespaces MCP tools as `mcp__<server key>__<tool>`, where the
+  server key is the dict key under `mcp_servers` — not the server's own
+  `name`. Keep the two identical (both `SERVER_NAME`) so this holds.
+  """
+  return [
+    f"mcp__{server_key}__{name}"
+    for name in ("search", "read", "theories", "record_theory")
+  ]

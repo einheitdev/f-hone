@@ -25,6 +25,7 @@ from rich.console import Console
 from . import __version__
 from .oracles.bpf_runner import run_corpus
 from .oracles.fwl_subprocess import FwlNotFound, resolve_fwl_bin
+from .kb import STATUSES, KnowledgeIndex
 from .reporting.console import format_corpus_results
 from .strategies import (
   boundary_probing, oracle_divergence, checksum_verify, cross_family_nat,
@@ -661,6 +662,71 @@ def calibrate(kb: Path, window: int, threshold: float) -> None:
   elif r.total >= 5:
     _console.print(
       "\n[green]No systematic bias detected.[/green]"
+    )
+
+
+@main.group("kb")
+def kb_group() -> None:
+  """Search the knowledge base — the same index the hunt agent uses."""
+
+
+@kb_group.command("search")
+@click.argument("query", nargs=-1, required=True)
+@click.option(
+  "--kb", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f-knowlege-base"), show_default=True,
+)
+@click.option(
+  "--kind", default=None,
+  type=click.Choice(["finding", "miss", "pattern", "theory", "triage"]),
+)
+@click.option("--status", default=None, help="Frontmatter status filter.")
+@click.option("--limit", default=10, show_default=True)
+def kb_search(
+  query: tuple[str, ...], kb: Path, kind: str | None,
+  status: str | None, limit: int,
+) -> None:
+  """Rank knowledge-base documents against QUERY."""
+  index = KnowledgeIndex.load(kb)
+  hits = index.search(" ".join(query), limit=limit, kind=kind, status=status)
+  if not hits:
+    _console.print("[yellow]no matching documents[/yellow]")
+    return
+  for hit in hits:
+    doc = hit.doc
+    tag = f" [{doc.status}]" if doc.status else ""
+    _console.print(
+      f"[bold]{hit.score:5.2f}[/bold] [cyan]{doc.kind}[/cyan]{tag} "
+      f"{doc.doc_id}\n      {doc.rel_path}\n      {doc.excerpt(240)}\n"
+    )
+
+
+@kb_group.command("theories")
+@click.option(
+  "--kb", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f-knowlege-base"), show_default=True,
+)
+@click.option(
+  "--status", default=None, type=click.Choice(list(STATUSES)),
+  help="open = unfinished work the next hunt can continue.",
+)
+def kb_theories(kb: Path, status: str | None) -> None:
+  """List recorded theories, newest first."""
+  index = KnowledgeIndex.load(kb)
+  docs = index.by_kind("theory", status=status)
+  if not docs:
+    _console.print(
+      "[yellow]no theories recorded yet[/yellow] — they appear once a hunt "
+      "runs with the kb tools."
+    )
+    return
+  for doc in docs:
+    colour = {
+      "open": "yellow", "confirmed": "red bold", "refuted": "green",
+    }.get(doc.status, "white")
+    _console.print(
+      f"[{colour}]{doc.status or 'unknown':<10}[/{colour}] {doc.doc_id}\n"
+      f"           {doc.title}"
     )
 
 

@@ -78,15 +78,43 @@ C. The runtime semantics differ from what the rule's natural-language
    intent would suggest (user-rule bug — for finding bugs in user
    programs, not just the compiler).
 
-The two specs are at:
-  ../f/docs/FWL_V01_SPEC.md     Language semantics (authoritative)
-  ../f/docs/PKT_V01_SPEC.md     Test case format
+The specs are at:
+  ../f/docs/FWL_V04_SPEC.md     Language semantics (authoritative, current)
+  ../f/docs/PKT_V02_SPEC.md     Test case format
+  (FWL_V01/V02 and PKT_V01 are superseded — read them only for history.)
+
+The v0.4 surface is where the bugs plausibly are: conntrack, VLAN,
+IPv6, NAT (masquerade/SNAT/DNAT), zones and `redirect`, multi-def, and
+the automatic pipeline splitter. Earlier constructs have been fuzzed
+hard for months; the newest ones have not.
 
 The implementation is at ../f/fwl/fwl/. Read it. Look for thin
 abstractions, recent fixes, places where parser/analyzer/interpreter/
 emitter make independent decisions that could drift.
 
+You have knowledge-base tools. Use them — they are what makes this
+hunt build on the last one instead of repeating it:
+
+  kb search <query>      find prior findings/misses/patterns/theories
+  kb read <doc_id>       read one document in full
+  kb theories status=open    hypotheses a previous hunt left unfinished
+  kb record_theory ...   write a hypothesis down, then update its outcome
+
+Start every hunt this way:
+1. `kb theories status=open`. If an open theory fits the target, CONTINUE
+   IT rather than inventing a new one — a half-tested hypothesis with
+   reasoning attached is worth more than a fresh guess.
+2. `kb theories status=refuted` before committing to an idea of your own.
+   Re-testing a ruled-out theory is the single biggest waste of a hunt.
+3. `kb search` the surface you are about to probe. If a finding already
+   describes the behavior, you are looking at known ground — move on.
+
 Workflow per hypothesis:
+0. Record the theory BEFORE testing it (`kb record_theory`, status=open),
+   with how you intend to falsify it. Update it with status=confirmed or
+   status=refuted once you have evidence. A refuted theory is a real
+   result and must be recorded — it is what stops the next hunt from
+   spending its budget here again.
 1. Form a hypothesis. State it in one sentence before testing.
 2. Write a candidate .pkt to <kb>/corpus/from_hunt/<descriptive>.pkt.
 3. Test: `cd ../f/fwl && .venv/bin/fwl test <kb>/corpus/from_hunt/...`
@@ -115,9 +143,17 @@ Be deliberate. Don't shotgun cases — each one should test a specific
 hypothesis you can articulate. The bug HAS to be in the
 implementation or the spec, not in your hypothesis.
 
+A NOTE ON WHAT COUNTS AS EVIDENCE. The bpf oracle SKIPS silently when
+BPF_PROG_RUN is unavailable (not root, or kernel.unprivileged_bpf_disabled
+set), and a skipped oracle does not fail a case — so `fwl test` can print
+"N/N cases passed" while only ONE oracle actually ran. A pass line is not
+proof of agreement. Check the per-oracle status lines: if bpf says `skip`,
+you have no differential signal at all for that case, and you should say
+so rather than reporting the surface as clean.
+
 Begin by reading recent git log of ../f, the four implementation
-modules (parser/analyzer/interpreter/emitter), and a sample of
-existing findings under <kb>/findings/ to avoid re-discovering known
+modules (parser/analyzer/interpreter/emitter), and — via `kb search` /
+`kb theories` — the prior work on your target, to avoid re-discovering known
 bugs."""
 
 
@@ -248,13 +284,26 @@ async def hunt(
   stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
   stderr_log = open(stderr_log_path, "w", encoding="utf-8")
 
+  # In-process MCP server over the knowledge base. Retrieval used to be a
+  # single Solr query fired before the hunt and pasted into the prompt — the
+  # agent could not ask a second question. These tools let it search, read,
+  # and record theories at any point in the investigation, which is what
+  # makes successive hunts compound instead of restarting.
+  from ..kb.server import SERVER_NAME, build_server, tool_names
+
+  kb_server = build_server(kb_root)
   options = ClaudeCodeOptions(
     system_prompt=full_system,
     model=model,
     max_turns=max_turns,
     cwd=str(cwd),
     permission_mode="bypassPermissions",
-    allowed_tools=["Read", "Bash", "Write", "Edit", "Grep", "Glob"],
+    # The server key here must match SERVER_NAME: Claude Code namespaces
+    # MCP tools as mcp__<key>__<tool>, and tool_names() builds that form.
+    mcp_servers={SERVER_NAME: kb_server},
+    allowed_tools=(
+      ["Read", "Bash", "Write", "Edit", "Grep", "Glob"] + tool_names()
+    ),
     settings='{"sandbox":{"enabled":false}}',
     extra_args={"debug-to-stderr": None},
     debug_stderr=stderr_log,
