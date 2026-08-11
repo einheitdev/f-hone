@@ -123,15 +123,29 @@ def regress(corpus: Path, fwl_bin: str | None, timeout: float) -> None:
   "--seed", type=int, default=0,
   help="RNG seed for stochastic strategies (oracle_divergence).",
 )
+@click.option(
+  "--wire", "wire_host", default=None,
+  help=("Also replay agreed cases on a hardware bench (e.g. "
+        "--wire f-rig) and flag anything the real datapath does "
+        "differently. The two software oracles share one model of "
+        "a packet, so they can agree and both be wrong; the wire "
+        "cannot. Costs ~2s per distinct program."),
+)
 def fuzz(
   strategy: str, kb: Path, fwl_bin: str | None,
-  count: int, seed: int,
+  count: int, seed: int, wire_host: str | None,
 ) -> None:
   """Deterministic discovery — no LLM, no API cost.
 
   Generates candidate (program, packet) pairs, runs them through both
   oracles, and writes findings + corpus entries to the knowledge base
   whenever the oracles disagree.
+
+  With --wire, every case the oracles agreed on is additionally
+  replayed on real hardware. That is where the v0.4 firewall
+  bypasses were found: both software oracles agreed, and both were
+  wrong, because neither can represent a fragment or an EtherType
+  the parser skips.
   """
   try:
     bin_path = resolve_fwl_bin(fwl_bin)
@@ -176,6 +190,7 @@ def fuzz(
       fwl_bin=bin_path,
       kb_root=kb,
       strategy_name=name,
+      wire_host=wire_host,
     )
 
     _console.print(

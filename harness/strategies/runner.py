@@ -53,8 +53,17 @@ def run_strategy(
   kb_root: Path,
   strategy_name: str,
   layer: Layer = Layer.COMPILER,
+  wire_host: str | None = None,
 ) -> tuple[list[Probe], StrategyResults]:
-  """Execute every Candidate, classify, write findings to kb_root."""
+  """Execute every Candidate, classify, write findings to kb_root.
+
+  With `wire_host` set, every candidate the software oracles
+  agreed on is additionally replayed on that hardware bench. The
+  two software oracles share a model of what a packet is, so they
+  can agree and both be wrong; the wire is the only oracle that
+  cannot. Agreement is checked in that direction deliberately —
+  a case the oracles already dispute is reported as an oracle
+  divergence and needs no second opinion."""
   probes: list[Probe] = []
   results = StrategyResults()
 
@@ -112,7 +121,67 @@ def run_strategy(
       else:
         results.runner_error += 1
 
+    if wire_host:
+      _check_against_wire(
+        probes, results, kb_root, strategy_name, layer, wire_host
+      )
+
   return probes, results
+
+
+def _check_against_wire(
+  probes: list[Probe],
+  results: StrategyResults,
+  kb_root: Path,
+  strategy_name: str,
+  layer: Layer,
+  wire_host: str,
+) -> None:
+  """Replay the agreed candidates on hardware and flag mismatches."""
+  from ..oracles import wire as wire_oracle
+
+  if not wire_oracle.available(wire_host):
+    # The bench is shared and may be busy or powered down. A
+    # missing wire oracle must not fail a strategy run that the
+    # software oracles completed perfectly well.
+    return
+
+  batch: list[tuple[str, str, str]] = []
+  by_name: dict[str, Probe] = {}
+  for probe in probes:
+    if probe.verdict != Verdict.AGREE:
+      continue
+    expected = probe.candidate.expected_action
+    if expected not in ('allow', 'drop'):
+      # redirect and compile-failure candidates have no simple
+      # pass/drop signature on a single port.
+      continue
+    builder = wire_oracle.builder_of(probe.candidate.pkt_yaml)
+    if not builder:
+      continue
+    batch.append(
+      (probe.candidate.name, probe.candidate.fw_source, builder)
+    )
+    by_name[probe.candidate.name] = probe
+
+  if not batch:
+    return
+
+  for name, res in wire_oracle.run_batch(batch, host=wire_host).items():
+    probe = by_name.get(name)
+    if probe is None or res.action is None:
+      # Unobservable is not a finding — see the note in wire.py.
+      continue
+    probe.wire_action = res.action
+    model = probe.bpf_action or probe.interpreter_action
+    if model and res.action != model:
+      probe.verdict = Verdict.WIRE_DIVERGENCE
+      results.agree -= 1
+      results.divergent += 1
+      finding = _write_divergence_finding(
+        probe, kb_root, strategy_name, layer
+      )
+      results.findings_written.append(finding)
 
 
 _DETAIL_GOT = re.compile(r"got\s+(?P<got>XDP_PASS|XDP_DROP)")
