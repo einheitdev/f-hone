@@ -16,7 +16,12 @@ that has already been ruled out.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import hashlib
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -70,6 +75,59 @@ class TheoryDraft:
   evidence: tuple[str, ...] = ()
 
 
+class TheoryConflict(RuntimeError):
+  """Raised when a theory changed under a compare-and-set write."""
+
+
+def content_hash(text: str) -> str:
+  """Stable digest of a theory document's bytes."""
+  return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@contextlib.contextmanager
+def _locked(path: Path):
+  """Hold an exclusive advisory lock for one read-modify-write.
+
+  `write_theory` reads the document (to preserve `created`) and then
+  rewrites it. With two hunts running concurrently against one kb —
+  the whole point of parallel hunts — those two steps interleave and
+  one update is silently lost. The lock lives beside the document so
+  it works across processes, not just threads.
+  """
+  path.parent.mkdir(parents=True, exist_ok=True)
+  lock_path = path.with_suffix(path.suffix + ".lock")
+  fh = open(lock_path, "w", encoding="utf-8")
+  try:
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    yield
+  finally:
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    fh.close()
+
+
+def _atomic_write(path: Path, text: str) -> None:
+  """Replace `path` with `text` in one step.
+
+  `Path.write_text` truncates and then writes, so a concurrent reader
+  can observe an empty or half-written theory. Writing a sibling temp
+  file and renaming it makes readers see either the old document or
+  the new one and never a torn one.
+  """
+  fd, tmp = tempfile.mkstemp(
+    dir=str(path.parent), prefix=path.name, suffix=".tmp"
+  )
+  try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+      fh.write(text)
+      fh.flush()
+      os.fsync(fh.fileno())
+    os.replace(tmp, path)
+  except BaseException:
+    with contextlib.suppress(OSError):
+      os.unlink(tmp)
+    raise
+
+
 def slugify(text: str, *, limit: int = 60) -> str:
   """Filesystem-safe slug from a title."""
   slug = _SLUG_STRIP.sub("-", text.lower()).strip("-")
@@ -84,7 +142,7 @@ def theory_path(kb_root: Path, doc_id: str) -> Path:
 
 def write_theory(
   kb_root: Path, draft: TheoryDraft, *, doc_id: str | None = None,
-  today: date | None = None,
+  today: date | None = None, expected_hash: str | None = None,
 ) -> tuple[Path, bool]:
   """Create or overwrite a theory document.
 
@@ -102,8 +160,14 @@ def write_theory(
     doc_id: Existing theory id to update; a new one is minted when omitted.
     today: Injected date, for deterministic tests.
 
+    expected_hash: When given, the write only proceeds if the document
+      on disk still hashes to this — a compare-and-set. Two hunts
+      updating one theory would otherwise silently lose one update,
+      and neither would be told.
+
   Raises:
     ValueError: If `draft.status` is not one of STATUSES.
+    TheoryConflict: If `expected_hash` no longer matches on disk.
   """
   if draft.status not in STATUSES:
     raise ValueError(
@@ -115,19 +179,27 @@ def write_theory(
 
   path = theory_path(kb_root, doc_id)
   path.parent.mkdir(parents=True, exist_ok=True)
-  is_new = not path.exists()
 
-  # Preserve the original creation date when updating an existing theory:
-  # `created` is what tells the next reader how long this has been open.
-  created = stamp
-  if path.exists():
-    for line in path.read_text(encoding="utf-8").splitlines():
+  with _locked(path):
+    is_new = not path.exists()
+    existing = ""
+    if not is_new:
+      existing = path.read_text(encoding="utf-8")
+    if expected_hash is not None and content_hash(existing) != expected_hash:
+      raise TheoryConflict(
+        f"{doc_id} changed since it was read — refusing to overwrite. "
+        "Re-read it and reapply your update."
+      )
+
+    # Preserve the original creation date when updating an existing
+    # theory: `created` tells the next reader how long it has been open.
+    created = stamp
+    for line in existing.splitlines():
       if line.startswith("created:"):
         created = line.split(":", 1)[1].strip() or stamp
         break
 
-  path.write_text(
-    _TEMPLATE.format(
+    _atomic_write(path, _TEMPLATE.format(
       doc_id=doc_id,
       status=draft.status,
       surface=draft.surface,
@@ -140,7 +212,5 @@ def write_theory(
       rationale=draft.rationale,
       falsification=draft.falsification,
       outcome=draft.outcome,
-    ),
-    encoding="utf-8",
-  )
+    ))
   return path, is_new

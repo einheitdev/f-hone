@@ -22,7 +22,9 @@ from typing import Any
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from .index import KnowledgeIndex
-from .theories import STATUSES, TheoryDraft, write_theory
+from .theories import (
+  STATUSES, TheoryConflict, TheoryDraft, content_hash, write_theory,
+)
 
 SERVER_NAME = "kb"
 
@@ -121,7 +123,7 @@ def build_server(kb_root: Path):
     {
       "title": str, "hypothesis": str, "surface": str, "rationale": str,
       "falsification": str, "outcome": str, "status": str, "doc_id": str,
-      "tests": str, "evidence": str,
+      "tests": str, "evidence": str, "base_hash": str,
     },
   )
   async def record_theory(args: dict[str, Any]) -> dict[str, Any]:
@@ -185,7 +187,16 @@ def apply_record_theory(
   )
   requested_id = args.get("doc_id") or None
   try:
-    path, is_new = write_theory(kb_root, draft, doc_id=requested_id)
+    path, is_new = write_theory(
+      kb_root, draft, doc_id=requested_id,
+      expected_hash=(args.get("base_hash") or None),
+    )
+  except TheoryConflict as exc:
+    return _text(
+      f"CONFLICT: {exc} Another hunt updated this theory while you "
+      "were working. Read it again, merge your finding into what is "
+      "there now, and record it with the new base_hash."
+    )
   except (OSError, ValueError) as exc:
     return _text(f"Could not write theory: {exc}")
 
@@ -197,14 +208,18 @@ def apply_record_theory(
       index.docs = [d for d in index.docs if d.path != path] + [fresh]
 
   doc_id = f"theory/{path.stem}"
+  digest = content_hash(path.read_text(encoding="utf-8"))
   if is_new:
     return _text(
-      f"Created {doc_id} (status={status}). Pass this doc_id to "
-      "record_theory again when you have evidence, so the outcome "
-      "lands on this theory instead of creating a second one."
+      f"Created {doc_id} (status={status}, base_hash={digest[:16]}). "
+      "Pass this doc_id to record_theory again when you have "
+      "evidence, so the outcome lands on this theory instead of "
+      "creating a second one."
     )
   if requested_id:
-    return _text(f"Updated {doc_id} (status={status}).")
+    return _text(
+      f"Updated {doc_id} (status={status}, base_hash={digest[:16]})."
+    )
   # No doc_id given, yet a document was already there: the minted id
   # collided with an existing theory and its contents have just been
   # replaced. Silence here is how a hunt loses work it thinks it saved.
