@@ -35,7 +35,7 @@ from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
 from .soak.report import build_digest, mail_digest
 from .strategies import (
-  boundary_probing, conntrack_lifecycle, nat_lifecycle,
+  boundary_probing, conntrack_lifecycle, metamorphic, nat_lifecycle,
   oracle_divergence, checksum_verify, cross_family_nat,
   pipeline_equivalence, rate_limit_lifecycle, zone_dispatch,
 )
@@ -60,6 +60,9 @@ _STRATEGIES = {
   # v0.4 zones. Fuzzes dispatch and the redirect DECISION; the
   # redirect destination is structurally unobservable here.
   "zone_dispatch": zone_dispatch.generate,
+  # Meaning-preserving rewrites compared against each other.
+  # Needs no oracle: a difference is a bug by construction.
+  "metamorphic": metamorphic.generate,
   # v0.4 § 6.6: run each program single-stage AND split, require
   # byte-identical results. Executed via a dedicated in-process path
   # (see the fuzz command) rather than the standard oracle runner.
@@ -193,6 +196,26 @@ def fuzz(
 
     # v0.4 § 6.6: pipeline_equivalence compares two compilations of one
     # program (single vs split), so it can't use the oracle runner.
+    if name == "metamorphic":
+      mm = metamorphic.run_metamorphic(cands)
+      _console.print(
+        f"  interpreter agreed: [green]{mm.interpreter_agree}[/green]\n"
+        f"  bpf agreed:         [green]{mm.bpf_agree}[/green]\n"
+        f"  divergent:          [red bold]{mm.divergent}[/red bold]\n"
+        f"  compile_failed:     {mm.compile_failed}\n"
+        f"  errors:             {mm.errors}"
+      )
+      if mm.bpf_unavailable:
+        _console.print(
+          f"  [yellow]{mm.bpf_unavailable} pair(s) compared on the "
+          "interpreter only[/yellow] — BPF_PROG_RUN unavailable, so "
+          "an emitter-side asymmetry could not be seen. Run as root."
+        )
+      for d in mm.divergences[:20]:
+        _console.print(f"  [red]> divergence[/red] {d}")
+      total_findings += mm.divergent
+      continue
+
     if name == "pipeline_equivalence":
       eq = pipeline_equivalence.run_equivalence(cands, kb_root=kb)
       _console.print(

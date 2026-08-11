@@ -14,7 +14,8 @@ Cycle order — the first step is the important one:
                  prove the harness still fails on each
   3. fuzz        boundary_probing, oracle_divergence,
                  pipeline_equivalence, checksum_verify,
-                 conntrack_lifecycle, nat_lifecycle
+                 conntrack_lifecycle, nat_lifecycle,
+                 metamorphic
   4. hunt        the agent — budget-gated
   5. tune        recompute strategy weights
 
@@ -319,8 +320,8 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   """Run each fuzz strategy with a fresh seed."""
   from ..strategies import (
     boundary_probing, checksum_verify, conntrack_lifecycle,
-    nat_lifecycle, oracle_divergence, pipeline_equivalence,
-    rate_limit_lifecycle, zone_dispatch,
+    metamorphic, nat_lifecycle, oracle_divergence,
+    pipeline_equivalence, rate_limit_lifecycle, zone_dispatch,
   )
   from ..strategies.runner import run_strategy
 
@@ -383,6 +384,28 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
     "fuzz:zone_dispatch",
     lambda: run_gen("zone_dispatch", zone_dispatch.generate()),
   ))
+
+  # Metamorphic relations need no oracle, so they get their own step:
+  # a difference between two forms of one program is a bug by
+  # construction, and it is the only technique here that can catch a
+  # misconception the interpreter and emitter SHARE.
+  def metamorphic_step() -> StepResult:
+    mm = metamorphic.run_metamorphic(metamorphic.generate())
+    detail = (
+      f"interp_agree={mm.interpreter_agree} bpf_agree={mm.bpf_agree} "
+      f"divergent={mm.divergent} compile_failed={mm.compile_failed}"
+    )
+    if mm.bpf_unavailable:
+      detail += (
+        f"  ! {mm.bpf_unavailable} compared on the interpreter only"
+      )
+    return StepResult(
+      name="fuzz:metamorphic",
+      status="findings" if mm.divergent else "ok",
+      detail=detail,
+      findings=mm.divergent,
+    )
+  steps.append(_timed("fuzz:metamorphic", metamorphic_step))
 
   # pipeline_equivalence compares two compilations of one program
   # (single vs. split), so it bypasses the oracle runner entirely.
