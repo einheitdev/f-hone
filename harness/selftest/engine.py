@@ -14,6 +14,8 @@ Method
 Four outcomes, deliberately distinct:
 
   detected      at least one case failed — the harness saw the defect
+  flaky         two runs of the same mutation disagreed; the result is
+                not trustworthy in either direction
   undetected    every case still passed AND the corpus does exercise
                 the relevant construct — a real blind spot in the
                 assertions
@@ -82,7 +84,7 @@ class MutantResult:
   @property
   def as_expected(self) -> bool:
     """True when the outcome matches the mutation's expectation."""
-    if self.status in ("not_applied", "no_coverage"):
+    if self.status in ("not_applied", "no_coverage", "flaky"):
       return False
     detected = self.status == "detected"
     return detected == self.mutation.expect_detected
@@ -348,11 +350,31 @@ def run_selftest(
     return report
 
   for mut in mutations:
-    report.results.append(
-      _run_one(
+    result = _run_one(
+      mut, package_dir, roots, python, timeout, cov, baseline_red
+    )
+    if result.status == "undetected":
+      # Confirm before believing it. A full sweep runs every mutation
+      # against the whole corpus back to back, and that has produced a
+      # false UNDETECTED: `conntrack_reverse_lookup_dropped` reported
+      # undetected in one batch and detected (30/587 cases) when run
+      # alone minutes later. A false UNDETECTED sends someone hunting a
+      # coverage gap that does not exist; a result that flips between
+      # runs is worth neither answer, so it is reported as its own
+      # status rather than silently taking the first one.
+      confirm = _run_one(
         mut, package_dir, roots, python, timeout, cov, baseline_red
       )
-    )
+      if confirm.status == "detected":
+        confirm.status = "flaky"
+        confirm.detail = (
+          "UNDETECTED on the first run and DETECTED "
+          f"({confirm.failed_cases}/{confirm.total_cases} cases) on an "
+          "immediate re-run. Neither answer is trustworthy — this is "
+          "harness non-determinism, not a coverage measurement."
+        )
+        result = confirm
+    report.results.append(result)
   return report
 
 

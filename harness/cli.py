@@ -30,6 +30,7 @@ from .kb import STATUSES, KnowledgeIndex
 from .reporting.console import format_corpus_results
 from .selftest import CATALOGUE, by_id, run_selftest
 from .selftest import coverage as selftest_coverage
+from .selftest import artifact as selftest_artifact
 from .selftest import writes as selftest_writes
 from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
@@ -1055,6 +1056,8 @@ def selftest(
       tag = "[green]DETECTED[/green]"
     elif res.status == "undetected":
       tag = "[red]UNDETECTED[/red]"
+    elif res.status == "flaky":
+      tag = "[red bold]FLAKY[/red bold]"
     elif res.status == "no_coverage":
       tag = "[magenta]NO COVERAGE[/magenta]"
     else:
@@ -1150,6 +1153,155 @@ def corpus_coverage(corpus: tuple[Path, ...]) -> None:
     )
     for path in cov.unparsed[:10]:
       _console.print(f"    {path}")
+
+
+@main.command("emit")
+@click.argument(
+  "source", type=click.Path(exists=True, path_type=Path)
+)
+@click.option(
+  "--fwl-src", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f/fwl"), show_default=True,
+  help="Directory CONTAINING the fwl/ package.",
+)
+@click.option(
+  "--side-by-side", is_flag=True,
+  help="Print the policy first, then its emitted C.",
+)
+def emit(source: Path, fwl_src: Path, side_by_side: bool) -> None:
+  """Print the C the compiler generates for a .fw policy.
+
+  Every analysis hone has performed until now reasoned about the
+  generator — `emitter.py`, the Python that writes the C. It has never
+  looked at the C itself, nor at the object it compiles to. That is a
+  whole surface at zero coverage, and it is the only view of the
+  compiler that does not pass through the interpreter at any point:
+  the interpreter and the emitter share the AST, the analyzer and one
+  reading of the spec, so a misunderstanding they share is invisible
+  to any comparison between them. The emitted artifact is downstream
+  of the emitter alone.
+
+  The intended use is a code review: read the policy, read the C, and
+  answer whether this C implements what this policy says. The
+  reference is the policy text and the FWL spec — NOT the
+  interpreter. Reaching for the interpreter to settle a question here
+  throws away the independence that makes the exercise worth doing.
+  """
+  import sys as _sys
+  _sys.path.insert(0, str(fwl_src.resolve()))
+  from fwl import analyzer, emitter, parser
+  from fwl.errors import FwlException
+
+  policy = source.read_text(encoding="utf-8")
+  try:
+    program = analyzer.analyze(parser.parse(policy))
+  except FwlException as exc:
+    _console.print(f"[red]{exc.error.format()}[/red]")
+    sys.exit(2)
+
+  if side_by_side:
+    _console.print("[bold]=== policy[/bold]")
+    print(policy)
+    _console.print("[bold]=== emitted C[/bold]")
+  print(emitter.emit(program))
+
+
+@main.command("artifact-check")
+@click.option(
+  "--corpus", type=click.Path(exists=True, path_type=Path),
+  required=True, multiple=True,
+  help="Corpus directory whose policies to compile and check.",
+)
+@click.option(
+  "--fwl-src", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f/fwl"), show_default=True,
+  help="Directory CONTAINING the fwl/ package.",
+)
+@click.option("--limit", default=0, help="Stop after N policies (0=all).")
+def artifact_check(
+  corpus: tuple[Path, ...], fwl_src: Path, limit: int
+) -> None:
+  """Check structural invariants of the C the compiler emits.
+
+  Reads the artifact rather than the generator. It is the only view in
+  hone that does not pass through the interpreter, so it can see
+  things a shared-lineage comparison cannot — most directly, a rule
+  that vanishes during emission, which no behavioural test catches
+  unless it happens to send a packet matching exactly that rule.
+
+  A green result is evidence about STRUCTURE and nothing more. It does
+  not say the emitted program means what the policy says; that
+  question belongs to a reading review (`hone emit`) and to the
+  corpus.
+  """
+  import sys as _sys
+  import yaml as _yaml
+  _sys.path.insert(0, str(fwl_src.resolve()))
+  from fwl import analyzer, emitter, parser
+  from fwl.errors import FwlException
+
+  paths = []
+  for root in corpus:
+    paths.extend(sorted(root.rglob("*.pkt")))
+  if limit:
+    paths = paths[:limit]
+
+  checked = skipped = unchecked = 0
+  violations: list[tuple[str, str, str]] = []
+  for path in paths:
+    try:
+      doc = _yaml.safe_load(path.read_text(encoding="utf-8"))
+    except _yaml.YAMLError:
+      skipped += 1
+      continue
+    policy = (doc or {}).get("source_fw")
+    if not isinstance(policy, str):
+      skipped += 1
+      continue
+    try:
+      program = analyzer.analyze(parser.parse(policy))
+      emitted = emitter.emit(program)
+    except FwlException:
+      # Negative compile tests belong in the corpus; they are not
+      # artifacts to check.
+      skipped += 1
+      continue
+    checked += 1
+    report = selftest_artifact.check(policy, emitted)
+    unchecked += len(report.unchecked)
+    for v in report.violations:
+      violations.append((path.name, v.invariant, v.detail))
+
+  _console.print(
+    f"\n[bold]artifact check[/bold]  {checked} policy/ies compiled, "
+    f"{skipped} skipped (no policy, or a negative compile case)\n"
+  )
+  if unchecked:
+    _console.print(
+      f"[yellow]{unchecked} invariant(s) not evaluated[/yellow] — "
+      "counted apart from the ones that held, because a skipped check "
+      "is not a passing check.\n"
+    )
+  if not violations:
+    _console.print(
+      "[green]Every structural invariant holds.[/green] That is "
+      "evidence about structure — it does NOT say the emitted "
+      "programs mean what their policies say."
+    )
+    return
+  by_invariant: dict[str, int] = {}
+  for _, inv, _detail in violations:
+    by_invariant[inv] = by_invariant.get(inv, 0) + 1
+  _console.print(
+    f"[red bold]{len(violations)} violation(s)[/red bold] across "
+    f"{len(by_invariant)} invariant(s):"
+  )
+  for inv, n in sorted(by_invariant.items(), key=lambda kv: -kv[1]):
+    _console.print(f"  [red]{n:>5}[/red]  {inv}")
+  _console.print("")
+  for name, inv, detail in violations[:15]:
+    _console.print(f"  {name}\n      [{inv}] {detail}")
+  sys.exit(1)
 
 
 @main.command("write-coverage")

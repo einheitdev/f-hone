@@ -61,6 +61,9 @@ def test_detection_ignores_cases_that_were_already_red(
   runs = [
     _verdict(good=True, openbug=False),   # baseline
     _verdict(good=True, openbug=False),   # mutant: nothing new broke
+    # An undetected result is re-run before it is believed, so the
+    # confirmation needs a verdict too. It agrees, so the result stands.
+    _verdict(good=True, openbug=False),
   ]
   monkeypatch.setattr(
     engine, "run_corpora", lambda *a, **k: runs.pop(0)
@@ -143,3 +146,39 @@ def test_a_stale_anchor_is_not_applied_not_undetected(
   assert report.results[0].status == "not_applied"
   assert report.applied == []
   assert not report.sound
+
+
+def test_an_undetected_result_is_confirmed_before_it_is_believed(
+  tmp_path, monkeypatch
+):
+  """A full sweep produced a false UNDETECTED once, and the same
+  mutation detected 30/587 cases when re-run minutes later. Taking the
+  first answer sends someone hunting a coverage gap that isn't there.
+  """
+  runs = [
+    _verdict(good=True),                 # baseline
+    _verdict(good=True),                 # mutant: nothing broke
+    _verdict(good=False),                # re-run: it did break
+  ]
+  monkeypatch.setattr(
+    engine, "run_corpora", lambda *a, **k: runs.pop(0)
+  )
+  report = engine.run_selftest(
+    _fwl_src(tmp_path), _corpus(tmp_path), mutations=(_MUT,)
+  )
+  res = report.results[0]
+  assert res.status == "flaky", res.status
+  assert "non-determinism" in res.detail
+  assert not report.sound, "a flaky result must not pass the run"
+
+
+def test_a_stable_undetected_stays_undetected(tmp_path, monkeypatch):
+  """Confirmation must not turn a real gap into a flake."""
+  runs = [_verdict(good=True), _verdict(good=True), _verdict(good=True)]
+  monkeypatch.setattr(
+    engine, "run_corpora", lambda *a, **k: runs.pop(0)
+  )
+  report = engine.run_selftest(
+    _fwl_src(tmp_path), _corpus(tmp_path), mutations=(_MUT,)
+  )
+  assert report.results[0].status == "undetected"
