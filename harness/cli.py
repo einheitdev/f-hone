@@ -30,6 +30,7 @@ from .kb import STATUSES, KnowledgeIndex
 from .reporting.console import format_corpus_results
 from .selftest import CATALOGUE, by_id, run_selftest
 from .selftest import coverage as selftest_coverage
+from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
 from .soak.report import build_digest, mail_digest
 from .strategies import (
@@ -939,9 +940,31 @@ def selftest(
       f"[red bold]baseline is not green[/red bold] "
       f"({report.baseline_cases} cases) — fix the corpus before "
       "measuring detection; every mutant would 'fail' for reasons "
-      "that predate the mutation."
+      "that predate the mutation.\n"
+      f"  {len(report.unexpected_red)} unexplained failure(s):"
+    )
+    for name in report.unexpected_red[:20]:
+      _console.print(f"    {name}")
+    _console.print(
+      "  If one of these reproduces a known open finding, list it in "
+      f"a {KNOWN_RED_FILE} file in its corpus root — naming it keeps "
+      "it out of the baseline without hiding it."
     )
     sys.exit(1)
+
+  if report.known_red_seen:
+    _console.print(
+      f"[yellow]note[/yellow]: {len(report.known_red_seen)} case(s) "
+      "fail at baseline by declaration (open findings) and are "
+      "excluded from detection counts: "
+      f"{', '.join(report.known_red_seen[:6])}"
+    )
+  if report.stale_known_red:
+    _console.print(
+      f"[red]{len(report.stale_known_red)} {KNOWN_RED_FILE} entr(ies) "
+      "now pass[/red] — remove them, or the next real failure of "
+      f"those cases is excused: {', '.join(report.stale_known_red)}"
+    )
 
   # An unavailable BPF oracle silently caps what is detectable. Say so
   # up front, loudly, with the fix — a low detection rate below is a

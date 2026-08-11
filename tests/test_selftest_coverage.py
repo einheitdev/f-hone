@@ -166,3 +166,33 @@ def test_all_detected_is_sound():
   )
   assert report.sound
   assert report.detection_rate == 1.0
+
+
+def test_load_known_red_reads_names_and_ignores_comments(tmp_path):
+  root = _corpus(tmp_path, plain=_PLAIN_CASE)
+  (root / "KNOWN_RED").write_text(
+    "# reproduces finding/2026-06-28-arp-early-out\n"
+    "corpus/from_hunt/v01_shaped_vs_v6_packet.pkt\n"
+    "\n"
+    "  other.pkt   # trailing comment\n",
+    encoding="utf-8",
+  )
+  from harness.selftest.engine import load_known_red
+  assert load_known_red([root]) == {
+    "v01_shaped_vs_v6_packet.pkt", "other.pkt"
+  }
+
+
+def test_load_known_red_is_empty_without_the_file(tmp_path):
+  from harness.selftest.engine import load_known_red
+  assert load_known_red([_corpus(tmp_path, plain=_PLAIN_CASE)]) == set()
+
+
+def test_stale_known_red_entry_makes_the_run_unsound():
+  """A cured bug whose entry stays behind excuses the next failure."""
+  report = SelftestReport(
+    baseline_green=True, baseline_cases=10, bpf_ran=10, bpf_skipped=0,
+    results=[_result("detected")],
+    stale_known_red=("v01_shaped_vs_v6_packet.pkt",),
+  )
+  assert not report.sound

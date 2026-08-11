@@ -97,6 +97,14 @@ class SelftestReport:
   bpf_ran: int
   bpf_skipped: int
   results: list[MutantResult] = field(default_factory=list)
+  # Cases already failing before any mutation. Split into the ones a
+  # KNOWN_RED file accounts for and the ones nobody has: the second
+  # list is what makes a corpus unusable as a baseline.
+  known_red_seen: tuple[str, ...] = ()
+  unexpected_red: tuple[str, ...] = ()
+  # KNOWN_RED entries that passed. A cured bug whose entry stays
+  # behind quietly excuses the next real failure of that case.
+  stale_known_red: tuple[str, ...] = ()
   coverage: coverage.CorpusCoverage = field(
     default_factory=coverage.CorpusCoverage
   )
@@ -151,16 +159,20 @@ class SelftestReport:
     """True when every mutation behaved as expected on a green base."""
     return (
       self.baseline_green
+      and not self.stale_known_red
       and bool(self.results)
       and all(r.as_expected for r in self.results)
     )
 
 
-def _oracles_that_failed(verdict: CorpusVerdict) -> tuple[str, ...]:
+def _oracles_that_failed(
+  verdict: CorpusVerdict, exclude: set[str] | None = None
+) -> tuple[str, ...]:
   """Names of oracles reporting fail/error on any case."""
   names: set[str] = set()
+  skip = exclude or set()
   for case in verdict.cases:
-    if case.passed:
+    if case.passed or case.pkt_file in skip:
       continue
     for oracle, status in case.oracles.items():
       if status in ("fail", "error"):
@@ -227,6 +239,38 @@ def _apply(package_dir: Path, mut: Mutation) -> str | None:
   return None
 
 
+KNOWN_RED_FILE = "KNOWN_RED"
+
+
+def load_known_red(roots: Sequence[Path]) -> set[str]:
+  """Read the KNOWN_RED file, if any, from each corpus root.
+
+  A knowledge-base corpus deliberately contains cases that fail: they
+  are the reproducers for open findings, and deleting them to get a
+  green run would delete the evidence. But a baseline with unexplained
+  failures cannot measure anything, so each such case must be named
+  here, one .pkt filename per line (`#` comments allowed), next to the
+  finding it belongs to. Naming is the point — an unlisted failure
+  stays an error, and a listed case that starts passing is reported as
+  stale rather than quietly forgiven.
+  """
+  names: set[str] = set()
+  for root in roots:
+    path = root / KNOWN_RED_FILE
+    if not path.is_file():
+      continue
+    for line in path.read_text(encoding="utf-8").splitlines():
+      entry = line.split("#", 1)[0].strip()
+      if entry:
+        names.add(Path(entry).name)
+  return names
+
+
+def _failing_names(verdict: CorpusVerdict) -> set[str]:
+  """Filenames of every case that did not pass."""
+  return {c.pkt_file for c in verdict.cases if not c.passed}
+
+
 def run_selftest(
   fwl_src: Path,
   corpus: Path | Sequence[Path],
@@ -234,6 +278,7 @@ def run_selftest(
   mutations: tuple[Mutation, ...] = CATALOGUE,
   python: str = "python3",
   timeout: float = 900.0,
+  known_red: set[str] | None = None,
 ) -> SelftestReport:
   """Baseline the corpus, then run every mutation against it.
 
@@ -247,6 +292,9 @@ def run_selftest(
     mutations: Catalogue subset to run.
     python: Interpreter used by the shim.
     timeout: Per-corpus-run timeout in seconds.
+    known_red: .pkt filenames expected to fail at baseline because
+      they reproduce an open finding. None reads them from each
+      root's KNOWN_RED file.
 
   Returns:
     A SelftestReport with per-mutation outcomes and the baseline.
@@ -270,13 +318,29 @@ def run_selftest(
 
   bpf_ran, bpf_skipped = _bpf_tally(base_verdict)
   cov = coverage.scan(roots)
+  expected_red = (
+    load_known_red(roots) if known_red is None else set(known_red)
+  )
+  baseline_red = _failing_names(base_verdict)
+  ran_names = {c.pkt_file for c in base_verdict.cases}
   report = SelftestReport(
-    baseline_green=base_verdict.all_passed,
     baseline_cases=len(base_verdict.cases),
     bpf_ran=bpf_ran,
     bpf_skipped=bpf_skipped,
     coverage=cov,
     bpf_unobservable=_unobservable_tally(base_verdict),
+    known_red_seen=tuple(sorted(baseline_red & expected_red)),
+    unexpected_red=tuple(sorted(baseline_red - expected_red)),
+    stale_known_red=tuple(sorted(
+      (expected_red & ran_names) - baseline_red
+    )),
+    # Green means "nothing fails that nobody accounted for". A corpus
+    # that reproduces open findings is still a usable baseline; a
+    # corpus with unexplained failures is not, because every mutant
+    # would inherit them.
+    baseline_green=(
+      bool(base_verdict.cases) and not (baseline_red - expected_red)
+    ),
   )
   if not report.baseline_green:
     # Detection against a red baseline is meaningless: every mutant
@@ -285,7 +349,9 @@ def run_selftest(
 
   for mut in mutations:
     report.results.append(
-      _run_one(mut, package_dir, roots, python, timeout, cov)
+      _run_one(
+        mut, package_dir, roots, python, timeout, cov, baseline_red
+      )
     )
   return report
 
@@ -297,6 +363,7 @@ def _run_one(
   python: str,
   timeout: float,
   cov: coverage.CorpusCoverage,
+  baseline_red: set[str],
 ) -> MutantResult:
   """Copy, mutate, run, classify — one planted defect."""
   started = time.monotonic()
@@ -330,13 +397,20 @@ def _run_one(
   # make a wrong probe silently exempt a mutation, which is the same
   # class of defect this whole module exists to prevent. Detection
   # despite zero coverage is reported as a broken probe, loudly.
-  failed = [c for c in verdict.cases if not c.passed]
+  # Detection is what the mutation BROKE, not what was already
+  # broken: a case reproducing an open finding fails identically with
+  # and without the defect, and counting it would credit the harness
+  # with a catch it did not make.
+  failed = [
+    c for c in verdict.cases
+    if not c.passed and c.pkt_file not in baseline_red
+  ]
   result = MutantResult(
     mutation=mut,
     status="detected" if failed else "undetected",
     failed_cases=len(failed),
     total_cases=len(verdict.cases),
-    caught_by=_oracles_that_failed(verdict),
+    caught_by=_oracles_that_failed(verdict, exclude=baseline_red),
     seconds=time.monotonic() - started,
     detail="" if failed else "every case still passed",
     covering_cases=covering,
