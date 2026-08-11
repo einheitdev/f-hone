@@ -27,6 +27,8 @@ from harness.strategies import (
   cross_family_nat,
   nat_lifecycle,
   oracle_divergence,
+  rate_limit_lifecycle,
+  zone_dispatch,
 )
 
 fwl_analyzer = pytest.importorskip("fwl.analyzer")
@@ -57,6 +59,8 @@ STRATEGIES = [
   pytest.param(cross_family_nat, id="cross_family_nat"),
   pytest.param(conntrack_lifecycle, id="conntrack_lifecycle"),
   pytest.param(nat_lifecycle, id="nat_lifecycle"),
+  pytest.param(rate_limit_lifecycle, id="rate_limit_lifecycle"),
+  pytest.param(zone_dispatch, id="zone_dispatch"),
 ]
 
 
@@ -104,6 +108,12 @@ def test_expected_action_matches_the_model(module):
     builder = packet.get("builder")
     if not builder or doc.get("state") or doc.get("sequence"):
       continue  # stateful cases need a seeded table
+    if doc.get("ingress_zone"):
+      # A multi-zone program must be dispatched to the block matching
+      # the ingress zone before evaluation; evaluating the whole
+      # program tests whichever block happens to be first.
+      # test_zone_dispatch_expectations_match_the_model does it right.
+      continue
     try:
       program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
       fields = fwl_pkt.build_packet(
@@ -293,3 +303,78 @@ def test_nat_lifecycle_never_pre_seeds_reply_mappings():
       f"{cand.name} pre-seeds the mapping it is meant to test"
     )
     assert len(doc.get("sequence") or []) >= 2, cand.name
+
+
+def test_rate_limit_lifecycle_steps_match_the_model():
+  """Replay each bucket climb through one carried state dict.
+
+  The property that matters is that step N's verdict depends on steps
+  1..N-1 having incremented the bucket — replaying with fresh state
+  per step would pass trivially and prove nothing, which is exactly
+  the blind spot the interpreter had before this round.
+  """
+  wrong = []
+  for cand in _candidates(rate_limit_lifecycle, limit=40):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+    state = {}
+    for step in doc["sequence"]:
+      want = ACTION_TO_XDP[step["expected"]["bpf_action"]]
+      fields = fwl_pkt.build_packet(
+        fwl_pkt.parse_builder(step["builder"])
+      ).fields
+      got = fwl_interp.evaluate_full(program, fields, state)
+      if got.action.value != want:
+        wrong.append((cand.name, step["name"], want, got.action.value))
+        break
+  assert not wrong, f"rate_limit steps contradict the model: {wrong[:3]}"
+
+
+def test_rate_limit_lifecycle_never_seeds_buckets():
+  """A seeded bucket is what made the write untestable in the first
+  place; these cases must start from nothing."""
+  for cand in _candidates(rate_limit_lifecycle, limit=40):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    assert "state" not in doc, f"{cand.name} seeds rate_limit state"
+    assert len(doc.get("sequence") or []) >= 2, cand.name
+
+
+def test_zone_dispatch_expectations_match_the_model():
+  """Zone cases are dispatched by `ingress_zone`, so the model must be
+  fed the same block the runner would pick — evaluating the whole
+  multi-zone program would silently test the wrong one."""
+  from fwl import runner as fwl_runner
+  wrong = []
+  for cand in _candidates(zone_dispatch, limit=60):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+    zoned = fwl_runner._zone_program(program, doc["ingress_zone"])
+    fields = fwl_pkt.build_packet(
+      fwl_pkt.parse_builder(doc["test_packet"]["builder"])
+    ).fields
+    got = fwl_interp.evaluate_full(zoned, fields)
+    want = doc["expected"]["bpf_action"]
+    if want == "redirect":
+      if got.action.value != "XDP_REDIRECT":
+        wrong.append((cand.name, want, got.action.value))
+      elif got.redirect_zone != doc["expected"].get("redirect_zone"):
+        wrong.append((cand.name, "zone", got.redirect_zone))
+    elif got.action.value != ACTION_TO_XDP[want]:
+      wrong.append((cand.name, want, got.action.value))
+  assert not wrong, f"zone expectations contradict the model: {wrong[:4]}"
+
+
+def test_zone_dispatch_covers_the_observable_negative():
+  """The redirect half a software oracle CAN see is the negative one.
+
+  A misdirected redirect is unobservable (both correct and wrong
+  destinations raise the same BPF_PROG_RUN error), but a redirect that
+  fires when it should not shows up as an error against an expected
+  drop. Cases of that shape are the ones carrying real signal, so at
+  least some must exist.
+  """
+  tags = [c.tags for c in _candidates(zone_dispatch, limit=60)]
+  assert any("negative" in t for t in tags), (
+    "no negative redirect cases — the generator would only be "
+    "producing cases whose bpf oracle skips"
+  )

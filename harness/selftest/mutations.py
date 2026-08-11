@@ -310,6 +310,22 @@ CATALOGUE: tuple[Mutation, ...] = (
     oracle="bpf",
     requires="rate_limit",
   ),
+  # Zones were the last v0.4 surface with no generator. This is the
+  # control on the cases zone_dispatch mints: `pkt.zone ==` folds at
+  # compile time (v0.4 6.4), so inverting the fold makes every zone
+  # comparison answer backwards. If the new cases discriminate at all,
+  # this is caught; if they were only exercising the verifier, it is
+  # not.
+  Mutation(
+    id="zone_compare_fold_inverted",
+    description="`pkt.zone == <name>` folds to its negation — every "
+                "zone comparison answers backwards",
+    target="emitter.py",
+    find='    return "1" if zone_name == node.zones[0] else "0"',
+    replace='    return "0" if zone_name == node.zones[0] else "1"',
+    oracle="bpf",
+    requires="zone_compare",
+  ),
   Mutation(
     id="interpreter_dnat_keeps_port",
     description="the interpreter's DNAT rewrites the address but not "

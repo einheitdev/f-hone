@@ -37,7 +37,7 @@ from .soak.report import build_digest, mail_digest
 from .strategies import (
   boundary_probing, conntrack_lifecycle, nat_lifecycle,
   oracle_divergence, checksum_verify, cross_family_nat,
-  pipeline_equivalence,
+  pipeline_equivalence, rate_limit_lifecycle, zone_dispatch,
 )
 from .strategies.runner import run_strategy
 
@@ -54,6 +54,12 @@ _STRATEGIES = {
   # Phase 5 NAT: the mapping INSTALL path, only observable
   # across two packets in one loaded program.
   "nat_lifecycle": nat_lifecycle.generate,
+  # The rate_limit bucket UPDATE, which no seeded
+  # single-packet case can reach.
+  "rate_limit_lifecycle": rate_limit_lifecycle.generate,
+  # v0.4 zones. Fuzzes dispatch and the redirect DECISION; the
+  # redirect destination is structurally unobservable here.
+  "zone_dispatch": zone_dispatch.generate,
   # v0.4 § 6.6: run each program single-stage AND split, require
   # byte-identical results. Executed via a dedicated in-process path
   # (see the fuzz command) rather than the standard oracle runner.
@@ -1129,7 +1135,12 @@ def corpus_coverage(corpus: tuple[Path, ...]) -> None:
   required=True, multiple=True,
   help="Corpus directory to sweep. Repeatable.",
 )
-def write_coverage(corpus: tuple[Path, ...]) -> None:
+@click.option(
+  "--fwl-src", type=click.Path(exists=True, path_type=Path), default=None,
+  help="Directory CONTAINING the fwl/ package. Given it, the sweep "
+       "also checks each site's declared gates still exist.",
+)
+def write_coverage(corpus: tuple[Path, ...], fwl_src: Path | None) -> None:
   """Which state the program WRITES, and whether any case sees it.
 
   Two survivors in a row came from one blind spot — the corpus tests
@@ -1143,7 +1154,12 @@ def write_coverage(corpus: tuple[Path, ...]) -> None:
   so a mutation there is an equivalent program and an undetected
   result says nothing about the corpus.
   """
-  rows = selftest_writes.sweep(list(corpus))
+  emitter_src = ""
+  if fwl_src is not None:
+    emitter = fwl_src / "fwl" / "emitter.py"
+    if emitter.exists():
+      emitter_src = emitter.read_text(encoding="utf-8")
+  rows = selftest_writes.sweep(list(corpus), emitter_src or None)
   cov = selftest_coverage.scan(list(corpus))
   _console.print(
     f"\n[bold]write coverage[/bold]  {cov.cases} case(s) across "
@@ -1169,6 +1185,18 @@ def write_coverage(corpus: tuple[Path, ...]) -> None:
     if row.site.mutations:
       _console.print(
         f"      mutations: {', '.join(row.site.mutations)}"
+      )
+    if row.multi_gated:
+      _console.print(
+        f"      [yellow]{len(row.site.gates)} gates guard this "
+        "write[/yellow] — COVERED means some case reaches it down "
+        "SOME path, not every path. Check for a case per gate."
+      )
+    for gate in row.stale_gates:
+      _console.print(
+        f"      [red]stale gate[/red]: {gate[:60]!r} no longer "
+        "appears exactly once in the emitter — this row's reasoning "
+        "about which paths reach the write is out of date"
       )
     _console.print("")
 

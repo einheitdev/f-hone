@@ -67,6 +67,14 @@ class WriteSite:
   observes: tuple[str, ...]
   # Catalogue mutations that plant a defect at this site.
   mutations: tuple[str, ...] = ()
+  # Source fragments in the emitter that GATE this write — the guards
+  # deciding whether it happens. A construct guarded in more than one
+  # place needs a corpus case per path, and this is the field that
+  # makes that checkable instead of remembered: conntrack creation is
+  # gated per-rule AND on the default action, and a defect in the
+  # first was invisible to every case that dropped via the second,
+  # while the sweep happily reported the site COVERED throughout.
+  gates: tuple[str, ...] = ()
 
 
 # Derived by walking every map write, ring-buffer submit, atomic add and
@@ -84,6 +92,11 @@ WRITE_SITES: tuple[WriteSite, ...] = (
     uses=("conntrack",),
     observes=("conntrack", "multi_packet"),
     mutations=("conntrack_entry_created_on_drop",),
+    gates=(
+      'create = ct_create if rule.action == ast.Action.ALLOW else ""',
+      'create = ct_create if zp.default.action == ast.Action.ALLOW'
+      ' else ""',
+    ),
   ),
   WriteSite(
     name="conntrack_state_byte",
@@ -176,6 +189,10 @@ class WriteVerdict:
   site: WriteSite
   using_cases: int
   observing_cases: int
+  # Gates declared for this site that are no longer in the emitter,
+  # or that now match more than once. Either means the guard structure
+  # moved and the corpus reasoning behind this row needs rechecking.
+  stale_gates: tuple[str, ...] = ()
 
   @property
   def verdict(self) -> str:
@@ -189,15 +206,45 @@ class WriteVerdict:
     """True when this site should have a mutation and does not."""
     return self.verdict == "UNOBSERVED" and not self.site.mutations
 
+  @property
+  def multi_gated(self) -> bool:
+    """True when more than one guard decides whether the write runs.
 
-def sweep(roots: Sequence[Path] | Path) -> list[WriteVerdict]:
-  """Classify every write site against the corpus at `roots`."""
+    COVERED on a multi-gated site is a weaker claim than it looks: it
+    says some case reaches the write down SOME path, not every path.
+    """
+    return len(self.site.gates) > 1
+
+
+def stale_gates(site: WriteSite, emitter_src: str) -> tuple[str, ...]:
+  """Declared gates that no longer appear exactly once in the emitter.
+
+  A gate that moved or multiplied invalidates this row's reasoning
+  about which corpus paths reach the write, so it is reported rather
+  than assumed still true.
+  """
+  return tuple(
+    gate for gate in site.gates if emitter_src.count(gate) != 1
+  )
+
+
+def sweep(
+  roots: Sequence[Path] | Path, emitter_src: str | None = None
+) -> list[WriteVerdict]:
+  """Classify every write site against the corpus at `roots`.
+
+  Pass the emitter's source to also check that each site's declared
+  gates are still present and still singular.
+  """
   cov = coverage.scan(roots)
   return [
     WriteVerdict(
       site=site,
       using_cases=cov.count_all(site.uses),
       observing_cases=cov.count_all(site.observes),
+      stale_gates=(
+        stale_gates(site, emitter_src) if emitter_src else ()
+      ),
     )
     for site in WRITE_SITES
   ]

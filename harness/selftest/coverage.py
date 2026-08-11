@@ -113,6 +113,10 @@ FEATURES: dict[str, tuple[str, Probe]] = {
     "carries an 802.1Q tag or matches pkt.vlan",
     lambda doc, raw: "vlan" in _source(doc) or "vlan" in _builders(doc),
   ),
+  "zone_compare": (
+    "compares pkt.zone against a zone name",
+    lambda doc, raw: "pkt.zone" in _source(doc),
+  ),
   "zone_redirect": (
     "compiles a `redirect to <zone>`",
     lambda doc, raw: "redirect to" in _source(doc),

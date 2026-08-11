@@ -320,6 +320,7 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   from ..strategies import (
     boundary_probing, checksum_verify, conntrack_lifecycle,
     nat_lifecycle, oracle_divergence, pipeline_equivalence,
+    rate_limit_lifecycle, zone_dispatch,
   )
   from ..strategies.runner import run_strategy
 
@@ -371,6 +372,16 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   steps.append(_timed(
     "fuzz:nat_lifecycle",
     lambda: run_gen("nat_lifecycle", nat_lifecycle.generate()),
+  ))
+  steps.append(_timed(
+    "fuzz:rate_limit_lifecycle",
+    lambda: run_gen(
+      "rate_limit_lifecycle", rate_limit_lifecycle.generate()
+    ),
+  ))
+  steps.append(_timed(
+    "fuzz:zone_dispatch",
+    lambda: run_gen("zone_dispatch", zone_dispatch.generate()),
   ))
 
   # pipeline_equivalence compares two compilations of one program
