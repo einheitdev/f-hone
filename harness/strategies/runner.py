@@ -39,6 +39,9 @@ class StrategyResults:
   divergent: int = 0
   compile_failed: int = 0
   runner_error: int = 0
+  # Cases where only one oracle ran (typically bpf skipped for
+  # lack of privilege). NOT agreement — see Verdict docs.
+  oracle_unavailable: int = 0
   findings_written: list[Path] = None  # type: ignore[assignment]
 
   def __post_init__(self):
@@ -95,6 +98,10 @@ def run_strategy(
       probes.append(probe)
       if probe.verdict == Verdict.AGREE:
         results.agree += 1
+      elif probe.verdict == Verdict.ORACLE_UNAVAILABLE:
+        # Not agreement: only one oracle ran. Counted separately
+        # so a run cannot look green while proving nothing.
+        results.oracle_unavailable += 1
       elif probe.verdict == Verdict.ORACLE_DIVERGENCE:
         results.divergent += 1
         finding_path = _write_divergence_finding(
@@ -149,7 +156,9 @@ def _check_against_wire(
   batch: list[tuple[str, str, str]] = []
   by_name: dict[str, Probe] = {}
   for probe in probes:
-    if probe.verdict != Verdict.AGREE:
+    if probe.verdict not in (
+      Verdict.AGREE, Verdict.ORACLE_UNAVAILABLE
+    ):
       continue
     expected = probe.candidate.expected_action
     if expected not in ('allow', 'drop'):
@@ -173,10 +182,17 @@ def _check_against_wire(
       # Unobservable is not a finding — see the note in wire.py.
       continue
     probe.wire_action = res.action
+    # Baseline must be something an oracle COMPUTED. When both
+    # skipped there is no model to contradict, so the hardware
+    # result is recorded without a verdict rather than compared
+    # against the strategy's own assertion.
     model = probe.bpf_action or probe.interpreter_action
     if model and res.action != model:
+      if probe.verdict == Verdict.AGREE:
+        results.agree -= 1
+      else:
+        results.oracle_unavailable -= 1
       probe.verdict = Verdict.WIRE_DIVERGENCE
-      results.agree -= 1
       results.divergent += 1
       finding = _write_divergence_finding(
         probe, kb_root, strategy_name, layer
@@ -215,11 +231,23 @@ def _classify(
 
   # All oracles passed (or the only failures were skips).
   if case.passed:
+    # Report only what an oracle actually computed. A passing oracle
+    # did compare its own result against `expected` and matched, so
+    # attributing that value to it is sound. A SKIPPED oracle
+    # computed nothing — claiming the expected value for it invents
+    # an agreement that never happened, and any downstream
+    # comparison (notably the hardware check) would then be measured
+    # against the strategy's own assertion rather than a computation.
+    interp_ok = case.oracles.get("interpreter") == "pass"
+    bpf_ok = case.oracles.get("bpf") == "pass"
     return Probe(
       candidate=cand,
-      verdict=Verdict.AGREE,
-      interpreter_action=cand.expected_action,
-      bpf_action=cand.expected_action,
+      verdict=(Verdict.AGREE if bpf_ok else Verdict.ORACLE_UNAVAILABLE),
+      interpreter_action=cand.expected_action if interp_ok else None,
+      bpf_action=cand.expected_action if bpf_ok else None,
+      detail=("" if bpf_ok else
+              f"bpf oracle {case.oracles.get('bpf', 'missing')}: "
+              f"{case.details.get('bpf', '')[:160]}"),
     )
 
   # Compile failure: distinct from oracle disagreement so the runner

@@ -20,6 +20,12 @@ class Verdict(str, enum.Enum):
   # IPv6 bypassing the default action) — invisible to both
   # software oracles because they share one model of a packet.
   WIRE_DIVERGENCE = "wire_divergence"
+  # Exactly one oracle ran, so nothing was differentially tested.
+  # Distinct from AGREE: two oracles concurring is evidence, one
+  # oracle running alone is not. The BPF oracle skips silently
+  # off-root (unprivileged_bpf_disabled), which made whole runs
+  # report 100% agreement while executing a single oracle.
+  ORACLE_UNAVAILABLE = "oracle_unavailable"
   COMPILE_FAILED = "compile_failed"
   RUNNER_ERROR = "runner_error"
 

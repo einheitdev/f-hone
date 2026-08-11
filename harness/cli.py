@@ -197,8 +197,19 @@ def fuzz(
       f"  agreed:           [green]{results.agree}[/green]\n"
       f"  divergent:        [red bold]{results.divergent}[/red bold]\n"
       f"  compile_failed:   {results.compile_failed}\n"
-      f"  runner_error:     {results.runner_error}"
+      f"  runner_error:     {results.runner_error}\n"
+      f"  oracle_unavail.:  {results.oracle_unavailable}"
     )
+    if results.oracle_unavailable:
+      pct = 100.0 * results.oracle_unavailable / max(results.total, 1)
+      _console.print(
+        f"  [yellow bold]! {results.oracle_unavailable} case(s) "
+        f"({pct:.0f}%) ran with only ONE oracle[/yellow bold] — "
+        "differential testing did not happen for them. The bpf "
+        "oracle skips silently without root or with "
+        "unprivileged_bpf_disabled set; check "
+        "/proc/sys/kernel/unprivileged_bpf_disabled and run as root."
+      )
     total_findings += len(results.findings_written)
     for path in results.findings_written:
       _console.print(f"  [red]> finding[/red] {path}")
