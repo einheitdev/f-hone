@@ -201,17 +201,30 @@ def _rate_limit_boundary_cases() -> Iterable[Candidate]:
     # contradicts — they could only ever land in runner_error, so
     # the one stateful built-in in the language contributed no
     # usable cases at all.
+    # 0 and 2**32 are outside the accepted range: the analyzer must
+    # reject them, so there is no runtime action to expect.
+    out_of_range = threshold < 1 or threshold > (1 << 32) - 1
+    # The .pkt body must assert the SAME thing `expected_action`
+    # claims. When the inverted reasoning above was corrected, only
+    # the Candidate field was updated and the body kept asserting
+    # `drop`, so every in-range case still failed — just under a
+    # different label ("strategy bug") that nobody reads as a defect
+    # in the strategy. Both are derived from one decision now.
+    if out_of_range:
+      packet_block = (
+        "test_packet:\n  builder: tcp(src_ip=\"1.2.3.4\")\n"
+        "\nexpected:\n  compiles: false\n"
+      )
+    else:
+      packet_block = _pkt_allow("tcp(src_ip=\"1.2.3.4\")")
     body = (
       f"name: \"rate_limit threshold {threshold}\"\n"
       f"source_fw: |\n  @xdp(eth0)\n"
       f"  drop if pkt.proto == tcp\n"
       f"       limited by rate_limit({threshold}, per=src_ip)\n"
       f"  default allow\n\n"
-      + _pkt("tcp(src_ip=\"1.2.3.4\")")
+      + packet_block
     )
-    # 0 and 2**32 are outside the accepted range: the analyzer must
-    # reject them, so there is no runtime action to expect.
-    out_of_range = threshold < 1 or threshold > (1 << 32) - 1
     yield Candidate(
       name=slug(f"rate_limit_threshold_{threshold}"),
       fw_source=fw,

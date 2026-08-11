@@ -23,6 +23,7 @@ import yaml
 from harness.strategies import (
   boundary_probing,
   checksum_verify,
+  conntrack_lifecycle,
   cross_family_nat,
   oracle_divergence,
 )
@@ -53,6 +54,7 @@ STRATEGIES = [
   pytest.param(oracle_divergence, id="oracle_divergence"),
   pytest.param(checksum_verify, id="checksum_verify"),
   pytest.param(cross_family_nat, id="cross_family_nat"),
+  pytest.param(conntrack_lifecycle, id="conntrack_lifecycle"),
 ]
 
 
@@ -178,3 +180,62 @@ def test_strategy_produces_distinct_programs(module):
     f"{module.__name__} generated {len(cands)} candidates but only "
     "one distinct program"
   )
+
+
+def test_conntrack_lifecycle_step_expectations_match_the_model():
+  """Replay each sequence through the interpreter's conntrack table.
+
+  The single-packet property test above skips sequences, which would
+  leave the one stateful construct in the language with generated
+  cases nobody checked. Here the whole sequence is replayed against
+  one table, exactly as the loaded BPF program would see it, and every
+  step's claim is compared against what the model computes.
+  """
+  wrong = []
+  for cand in _candidates(conntrack_lifecycle, limit=60):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+    table = fwl_interp.ConntrackTable()
+    for step in doc["sequence"]:
+      want = ACTION_TO_XDP[step["expected"]["bpf_action"]]
+      fields = fwl_pkt.build_packet(
+        fwl_pkt.parse_builder(step["builder"])
+      ).fields
+      got = fwl_interp.evaluate_full(program, fields, conntrack=table)
+      if got.action.value != want:
+        wrong.append((cand.name, step["name"], want, got.action.value))
+        break
+  assert not wrong, f"sequence steps contradict the model: {wrong[:5]}"
+
+
+def test_conntrack_lifecycle_cases_are_multi_packet():
+  """A single-packet case cannot reach a state transition at all."""
+  for cand in _candidates(conntrack_lifecycle, limit=40):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    assert len(doc.get("sequence") or []) >= 2, cand.name
+
+
+@pytest.mark.parametrize("module", STRATEGIES)
+def test_pkt_body_asserts_what_the_candidate_claims(module):
+  """The .pkt body and Candidate.expected_action must agree.
+
+  The runner classifies against the Candidate; `fwl test` asserts
+  against the body. When they disagree the case fails no matter what
+  the compiler does, and the runner labels it "strategy bug" — a
+  label that reads like a note rather than a defect, so seven
+  rate_limit cases sat broken through a corrected expectation that
+  only ever got applied to one of the two places.
+  """
+  wrong = []
+  for cand in _candidates(module):
+    if cand.expected_action is None:
+      # The strategy claims nothing, so the body's action is a
+      # placeholder the runner is expected to ignore.
+      continue
+    doc = yaml.safe_load(cand.pkt_yaml) or {}
+    if doc.get("sequence"):
+      continue  # per-step expectations, no case-level action
+    stated = (doc.get("expected") or {}).get("bpf_action")
+    if stated != cand.expected_action:
+      wrong.append((cand.name, cand.expected_action, stated))
+  assert not wrong, f"candidate and .pkt body disagree: {wrong[:5]}"

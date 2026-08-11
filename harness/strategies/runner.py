@@ -200,7 +200,8 @@ def _check_against_wire(
       results.findings_written.append(finding)
 
 
-_DETAIL_GOT = re.compile(r"got\s+(?P<got>XDP_PASS|XDP_DROP)")
+_DETAIL_GOT = re.compile(r"got\s+(?P<got>XDP_[A-Z]+)")
+_DETAIL_WANT = re.compile(r"expected\s+(?P<want>XDP_[A-Z]+)")
 
 
 def _extract_actual(detail: str) -> str | None:
@@ -209,6 +210,24 @@ def _extract_actual(detail: str) -> str | None:
     return None
   m = _DETAIL_GOT.search(detail)
   return m.group("got") if m else None
+
+
+def _extract_expected(detail: str) -> str | None:
+  """Pull the 'expected XDP_X' value out of a failure message.
+
+  What the failing oracle was measured against is what the *other*
+  oracle computed, which is the only honest thing to attribute to an
+  oracle that merely reported `pass`.
+  """
+  if not detail:
+    return None
+  m = _DETAIL_WANT.search(detail)
+  return m.group("want") if m else None
+
+
+def _ran(status: str | None) -> bool:
+  """True when an oracle produced a result rather than skipping."""
+  return status in ("pass", "fail", "error")
 
 
 def _classify(
@@ -269,6 +288,24 @@ def _classify(
   # do they agree with EACH OTHER?
   if interp_got and bpf_got:
     if interp_got == bpf_got:
+      if cand.expected_action is None:
+        # The strategy declined to claim an answer — the .pkt carries
+        # a placeholder purely because `fwl test` needs one, and the
+        # question asked is "do the two oracles agree?". They did.
+        # Scoring this as an error made oracle_divergence, the
+        # largest generator in the soak, report half of every run as
+        # broken while it was in fact working: 154 of 300 candidates,
+        # measured on deb-02 as root.
+        return Probe(
+          candidate=cand,
+          verdict=Verdict.AGREE,
+          interpreter_action=interp_got,
+          bpf_action=bpf_got,
+          detail=(
+            "no expectation claimed; both oracles computed "
+            f"{interp_got}"
+          ),
+        )
       # Oracles agreed; the strategy's expected was wrong. Bad test,
       # not a compiler bug.
       return Probe(
@@ -290,6 +327,36 @@ def _classify(
       detail=(
         f"interpreter={interp_got} bpf={bpf_got} "
         f"expected={cand.expected_action}"
+      ),
+    )
+
+  # Both oracles ran and exactly one rejected the case. That IS a
+  # disagreement: the passing oracle computed the asserted value and
+  # the failing one computed something else, or found the frame
+  # corrupt. This shape used to be filed as RUNNER_ERROR with the text
+  # "only one oracle ran", which was both wrong and expensive — it is
+  # the COMMON shape (a .pkt written against the interpreter's model
+  # fails only on the bpf side), so real divergences were being
+  # counted as harness noise and no finding was ever written for them.
+  if (
+    _ran(interp_status) and _ran(bpf_status)
+    and (interp_status == "pass") != (bpf_status == "pass")
+  ):
+    failed_oracle = "bpf" if bpf_status != "pass" else "interpreter"
+    detail_text = case.details.get(failed_oracle, "")
+    computed = _extract_expected(detail_text) or cand.expected_action
+    if failed_oracle == "bpf":
+      interp_action, bpf_action = computed, bpf_got
+    else:
+      interp_action, bpf_action = interp_got, computed
+    return Probe(
+      candidate=cand,
+      verdict=Verdict.ORACLE_DIVERGENCE,
+      interpreter_action=interp_action,
+      bpf_action=bpf_action,
+      detail=(
+        f"{failed_oracle} rejected a case the other oracle passed: "
+        f"{detail_text[:200]}"
       ),
     )
 
