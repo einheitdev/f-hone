@@ -14,6 +14,18 @@ class Verdict(str, enum.Enum):
   """Classification of one (program, packet) probe."""
   AGREE = "agree"
   ORACLE_DIVERGENCE = "oracle_divergence"
+  # The software oracles agreed with each other but the hardware
+  # datapath did something else. This is the class the f-rig bench
+  # found twice in v0.4 (fragment payloads parsed as L4 headers;
+  # IPv6 bypassing the default action) — invisible to both
+  # software oracles because they share one model of a packet.
+  WIRE_DIVERGENCE = "wire_divergence"
+  # Exactly one oracle ran, so nothing was differentially tested.
+  # Distinct from AGREE: two oracles concurring is evidence, one
+  # oracle running alone is not. The BPF oracle skips silently
+  # off-root (unprivileged_bpf_disabled), which made whole runs
+  # report 100% agreement while executing a single oracle.
+  ORACLE_UNAVAILABLE = "oracle_unavailable"
   COMPILE_FAILED = "compile_failed"
   RUNNER_ERROR = "runner_error"
 
@@ -37,6 +49,10 @@ class Probe:
   interpreter_action: str | None
   bpf_action: str | None
   detail: str = ""
+  # What real hardware did, when a wire oracle was consulted.
+  # None means "not checked" or "could not be observed" — never
+  # assume a drop from the absence of an arrival.
+  wire_action: str | None = None
 
 
 def slug(text: str, limit: int = 80) -> str:

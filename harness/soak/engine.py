@@ -1,0 +1,415 @@
+"""One soak cycle, in Python.
+
+Replaces scripts/hone-soak.sh. The shell version shelled back out to
+`hone` for every step, which meant its control flow lived in trap
+handlers, awk arithmetic and exit-code plumbing that nobody could
+debug. This calls the same library functions the CLI calls, so a
+failing step raises where it failed.
+
+Cycle order — the first step is the important one:
+
+  0. preflight   refuse to run at all unless BOTH oracles work
+  1. regress     the kb corpus
+  2. selftest    plant a defect; prove the harness still fails
+  3. fuzz        boundary_probing, oracle_divergence,
+                 pipeline_equivalence, checksum_verify
+  4. hunt        the agent — budget-gated
+  5. tune        recompute strategy weights
+
+Preflight exists because the failure it catches is invisible: a
+skipped oracle does not fail a case, so an unprivileged soak reports
+a wall of green while comparing one oracle against itself. Refusing
+to start is the only honest response — a degraded differential test
+is not degraded, it is meaningless.
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from ..oracles.bpf_runner import run_corpus
+from ..selftest import by_id, run_selftest
+
+_PROBE_PKT = """name: oracle availability probe
+source_fw: |
+  @xdp(eth0)
+  default allow
+test_packet:
+  builder: tcp(src_ip="10.0.0.1", dst_ip="10.0.0.2", dst_port=80)
+expected:
+  compiles: true
+  bpf_action: allow
+"""
+
+
+@dataclass
+class StepResult:
+  """Outcome of one step in the cycle."""
+
+  name: str
+  status: str  # "ok" | "findings" | "failed" | "skipped"
+  detail: str = ""
+  seconds: float = 0.0
+  findings: int = 0
+
+
+@dataclass
+class SoakConfig:
+  """Everything one cycle needs to run."""
+
+  kb: Path
+  fwl_repo: Path
+  fwl_bin: str
+  target: Path | None = None
+  model: str = "claude-opus-4-7"
+  daily_budget_usd: float = 10.0
+  hunt_turns: int = 200
+  state_dir: Path = Path(".state/soak")
+  # Candidate counts per fuzz strategy.
+  divergence_count: int = 1000
+  pipeline_count: int = 400
+  checksum_count: int = 300
+
+
+@dataclass
+class SoakReport:
+  """Result of a whole cycle."""
+
+  started: str
+  steps: list[StepResult] = field(default_factory=list)
+  aborted: str = ""
+
+  @property
+  def findings(self) -> int:
+    """Total findings written across all steps."""
+    return sum(s.findings for s in self.steps)
+
+  @property
+  def ok(self) -> bool:
+    """True when the cycle ran to completion without a failed step."""
+    return not self.aborted and all(
+      s.status != "failed" for s in self.steps
+    )
+
+
+class OraclePreflightError(RuntimeError):
+  """Raised when the BPF oracle cannot run — soaking would be a lie."""
+
+
+def preflight_oracles(fwl_bin: str, timeout: float = 120.0) -> str:
+  """Verify the BPF oracle actually executes. Raises if it does not.
+
+  Compiles and runs one trivial always-allow program. The BPF oracle
+  must report `pass`; `skip` means BPF_PROG_RUN was unavailable, and
+  every differential result for the rest of the cycle would be a
+  single oracle agreeing with itself.
+
+  Returns:
+    A short human-readable description of the working configuration.
+
+  Raises:
+    OraclePreflightError: with the diagnosis and the fix.
+  """
+  with tempfile.TemporaryDirectory(prefix="hone-preflight-") as tmp:
+    probe = Path(tmp)
+    (probe / "probe.pkt").write_text(_PROBE_PKT)
+    verdict = run_corpus(fwl_bin, probe, timeout=timeout)
+
+  bpf = {}
+  for case in verdict.cases:
+    bpf = case.oracles
+    if case.oracles.get("bpf") == "pass":
+      return f"bpf oracle OK (uid={os.geteuid()})"
+  if not verdict.cases:
+    # No cases parsed at all: the probe never ran, so this says
+    # nothing about BPF. Fail loudly rather than blame privileges.
+    raise OraclePreflightError(
+      "oracle preflight produced no cases — the probe .pkt did not "
+      f"parse against this fwl build. stdout: {verdict.raw[:300]}"
+      if hasattr(verdict, "raw") else
+      "oracle preflight produced no cases — the probe .pkt did not "
+      "parse against this fwl build."
+    )
+
+  try:
+    sysctl = Path(
+      "/proc/sys/kernel/unprivileged_bpf_disabled"
+    ).read_text().strip()
+  except OSError:
+    sysctl = "?"
+  raise OraclePreflightError(
+    f"BPF oracle unavailable (uid={os.geteuid()}, "
+    f"unprivileged_bpf_disabled={sysctl}, oracles={bpf or 'none'}). "
+    "A soak without the second oracle cannot find a single bug and "
+    "will report perfect results doing it. Run as root."
+  )
+
+
+def _entropy_seed() -> int:
+  """A fresh 32-bit seed per run.
+
+  The shell version derived the seed from the hour of day, which gave
+  four seeds total: after four hours the soak regenerated identical
+  programs forever, and every additional hour of running added
+  nothing.
+  """
+  return random.SystemRandom().getrandbits(32)
+
+
+def run_cycle(cfg: SoakConfig) -> SoakReport:
+  """Run one full soak cycle. Aborts early if preflight fails."""
+  started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+  report = SoakReport(started=started)
+
+  try:
+    detail = preflight_oracles(cfg.fwl_bin)
+  except OraclePreflightError as exc:
+    report.aborted = str(exc)
+    report.steps.append(
+      StepResult(name="preflight", status="failed", detail=str(exc))
+    )
+    return report
+  report.steps.append(
+    StepResult(name="preflight", status="ok", detail=detail)
+  )
+
+  report.steps.append(_step_regress(cfg))
+  report.steps.append(_step_selftest(cfg))
+  for step in _steps_fuzz(cfg):
+    report.steps.append(step)
+  report.steps.append(_step_hunt(cfg))
+  report.steps.append(_step_tune(cfg))
+  _record_cycle(cfg, report)
+  return report
+
+
+def _record_cycle(cfg: SoakConfig, report: SoakReport) -> None:
+  """Append one structured record per cycle.
+
+  The shell version left only free text in log files, so the daily
+  digest had to grep for 'FAIL'. A JSONL record per cycle means the
+  digest reads data instead of guessing at prose.
+  """
+  day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+  path = cfg.state_dir / day / "cycles.jsonl"
+  path.parent.mkdir(parents=True, exist_ok=True)
+  record = {
+    "started": report.started,
+    "aborted": report.aborted,
+    "findings": report.findings,
+    "steps": [
+      {
+        "name": s.name, "status": s.status,
+        "seconds": round(s.seconds, 1), "detail": s.detail,
+        "findings": s.findings,
+      }
+      for s in report.steps
+    ],
+  }
+  with path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\n")
+
+
+def _timed(name: str, fn) -> StepResult:
+  """Run `fn`, capturing duration and turning exceptions into failure."""
+  started = time.monotonic()
+  try:
+    result = fn()
+  except Exception as exc:  # noqa: BLE001 - a soak step must not kill the cycle
+    return StepResult(
+      name=name, status="failed", detail=f"{type(exc).__name__}: {exc}",
+      seconds=time.monotonic() - started,
+    )
+  result.seconds = time.monotonic() - started
+  return result
+
+
+def _step_regress(cfg: SoakConfig) -> StepResult:
+  """Run the knowledge-base corpus."""
+  def go() -> StepResult:
+    corpus = cfg.kb / "corpus"
+    if not corpus.exists():
+      return StepResult(
+        name="regress", status="skipped", detail=f"no corpus at {corpus}"
+      )
+    verdict = run_corpus(cfg.fwl_bin, corpus, timeout=1800.0)
+    failed = [c for c in verdict.cases if not c.passed]
+    return StepResult(
+      name="regress",
+      status="ok" if not failed else "failed",
+      detail=f"{len(verdict.cases) - len(failed)}/{len(verdict.cases)} passed",
+    )
+  return _timed("regress", go)
+
+
+def _step_selftest(cfg: SoakConfig) -> StepResult:
+  """Plant one defect and confirm the harness still notices."""
+  def go() -> StepResult:
+    smoke = cfg.fwl_repo / "fwl" / "tests" / "corpus" / "00_smoke"
+    mut = by_id("action_swap")
+    if mut is None or not smoke.exists():
+      return StepResult(
+        name="selftest", status="skipped", detail="no smoke corpus"
+      )
+    rep = run_selftest(
+      cfg.fwl_repo / "fwl", smoke, mutations=(mut,), timeout=600.0
+    )
+    caught = bool(rep.detected)
+    return StepResult(
+      name="selftest",
+      status="ok" if caught else "failed",
+      detail=(
+        "planted defect detected — the harness can still fail"
+        if caught else
+        "PLANTED DEFECT SURVIVED — every result this cycle is suspect"
+      ),
+    )
+  return _timed("selftest", go)
+
+
+def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
+  """Run each fuzz strategy with a fresh seed."""
+  from ..strategies import (
+    boundary_probing, checksum_verify, oracle_divergence,
+    pipeline_equivalence,
+  )
+  from ..strategies.runner import run_strategy
+
+  steps: list[StepResult] = []
+
+  def run_gen(name: str, cands) -> StepResult:
+    _, results = run_strategy(
+      list(cands), fwl_bin=cfg.fwl_bin, kb_root=cfg.kb,
+      strategy_name=name,
+    )
+    unavailable = results.oracle_unavailable
+    detail = (
+      f"agree={results.agree} divergent={results.divergent} "
+      f"compile_failed={results.compile_failed} "
+      f"oracle_unavailable={unavailable}"
+    )
+    if unavailable:
+      detail += "  ! single-oracle cases: no differential test happened"
+    return StepResult(
+      name=f"fuzz:{name}",
+      status="findings" if results.findings_written else "ok",
+      detail=detail,
+      findings=len(results.findings_written),
+    )
+
+  steps.append(_timed(
+    "fuzz:boundary_probing",
+    lambda: run_gen("boundary_probing", boundary_probing.generate()),
+  ))
+  steps.append(_timed(
+    "fuzz:oracle_divergence",
+    lambda: run_gen(
+      "oracle_divergence",
+      oracle_divergence.generate(
+        count=cfg.divergence_count, seed=_entropy_seed()
+      ),
+    ),
+  ))
+  steps.append(_timed(
+    "fuzz:checksum_verify",
+    lambda: run_gen("checksum_verify", checksum_verify.generate()),
+  ))
+
+  # pipeline_equivalence compares two compilations of one program
+  # (single vs. split), so it bypasses the oracle runner entirely.
+  def pipeline() -> StepResult:
+    cands = list(pipeline_equivalence.generate())
+    eq = pipeline_equivalence.run_equivalence(cands, kb_root=cfg.kb)
+    return StepResult(
+      name="fuzz:pipeline_equivalence",
+      status="findings" if eq.divergent else "ok",
+      detail=(
+        f"agree={eq.agree} divergent={eq.divergent} "
+        f"skipped={eq.skipped} errors={eq.errors}"
+      ),
+      findings=eq.divergent,
+    )
+  steps.append(_timed("fuzz:pipeline_equivalence", pipeline))
+  return steps
+
+
+def _spend_file(cfg: SoakConfig) -> Path:
+  """Path of today's spend tally."""
+  day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+  return cfg.state_dir / day / "spend.json"
+
+
+def _read_spend(cfg: SoakConfig) -> float:
+  """Today's accumulated hunt spend in USD."""
+  path = _spend_file(cfg)
+  if not path.exists():
+    return 0.0
+  try:
+    return float(json.loads(path.read_text()).get("usd", 0.0))
+  except (ValueError, OSError):
+    return 0.0
+
+
+def _write_spend(cfg: SoakConfig, usd: float) -> None:
+  """Persist today's accumulated hunt spend."""
+  path = _spend_file(cfg)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps({"usd": round(usd, 4)}))
+
+
+def _step_hunt(cfg: SoakConfig) -> StepResult:
+  """Run the agentic hunt, gated on the day's spend."""
+  def go() -> StepResult:
+    spent = _read_spend(cfg)
+    if spent >= cfg.daily_budget_usd:
+      return StepResult(
+        name="hunt", status="skipped",
+        detail=f"daily budget reached ({spent:.2f}/"
+               f"{cfg.daily_budget_usd:.2f} USD)",
+      )
+    import asyncio
+    from ..agents.pod import hunt as _hunt
+
+    result = asyncio.run(_hunt(
+      kb_root=cfg.kb,
+      target=cfg.target,
+      fwl_repo_root=cfg.fwl_repo,
+      max_turns=cfg.hunt_turns,
+      model=cfg.model,
+      solr_url=None,
+      focus=None,
+    ))
+    _write_spend(cfg, spent + float(result.total_cost_usd))
+    return StepResult(
+      name="hunt", status="ok",
+      detail=(
+        f"turns={result.turns} cost=${result.total_cost_usd:.4f} "
+        f"prior_context={result.context_items}"
+      ),
+    )
+  return _timed("hunt", go)
+
+
+def _step_tune(cfg: SoakConfig) -> StepResult:
+  """Recompute strategy weights from accumulated runs."""
+  def go() -> StepResult:
+    import math
+
+    from ..scheduling import recompute_weights
+    reg = recompute_weights(cfg.kb, c=math.sqrt(2))
+    if not reg.weights:
+      return StepResult(
+        name="tune", status="skipped", detail="no strategy runs yet"
+      )
+    top = sorted(
+      reg.weights.items(), key=lambda kv: kv[1], reverse=True
+    )[:3]
+    summary = " ".join(f"{k}={v:.2f}" for k, v in top)
+    return StepResult(name="tune", status="ok", detail=summary)
+  return _timed("tune", go)

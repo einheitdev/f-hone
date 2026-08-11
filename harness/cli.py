@@ -16,6 +16,7 @@ surface is stable while implementation lands.
 """
 from __future__ import annotations
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -27,6 +28,9 @@ from .oracles.bpf_runner import run_corpus
 from .oracles.fwl_subprocess import FwlNotFound, resolve_fwl_bin
 from .kb import STATUSES, KnowledgeIndex
 from .reporting.console import format_corpus_results
+from .selftest import CATALOGUE, by_id, run_selftest
+from .soak import SoakConfig, run_cycle
+from .soak.report import build_digest, mail_digest
 from .strategies import (
   boundary_probing, oracle_divergence, checksum_verify, cross_family_nat,
   pipeline_equivalence,
@@ -124,15 +128,29 @@ def regress(corpus: Path, fwl_bin: str | None, timeout: float) -> None:
   "--seed", type=int, default=0,
   help="RNG seed for stochastic strategies (oracle_divergence).",
 )
+@click.option(
+  "--wire", "wire_host", default=None,
+  help=("Also replay agreed cases on a hardware bench (e.g. "
+        "--wire f-rig) and flag anything the real datapath does "
+        "differently. The two software oracles share one model of "
+        "a packet, so they can agree and both be wrong; the wire "
+        "cannot. Costs ~2s per distinct program."),
+)
 def fuzz(
   strategy: str, kb: Path, fwl_bin: str | None,
-  count: int, seed: int,
+  count: int, seed: int, wire_host: str | None,
 ) -> None:
   """Deterministic discovery — no LLM, no API cost.
 
   Generates candidate (program, packet) pairs, runs them through both
   oracles, and writes findings + corpus entries to the knowledge base
   whenever the oracles disagree.
+
+  With --wire, every case the oracles agreed on is additionally
+  replayed on real hardware. That is where the v0.4 firewall
+  bypasses were found: both software oracles agreed, and both were
+  wrong, because neither can represent a fragment or an EtherType
+  the parser skips.
   """
   try:
     bin_path = resolve_fwl_bin(fwl_bin)
@@ -177,14 +195,26 @@ def fuzz(
       fwl_bin=bin_path,
       kb_root=kb,
       strategy_name=name,
+      wire_host=wire_host,
     )
 
     _console.print(
       f"  agreed:           [green]{results.agree}[/green]\n"
       f"  divergent:        [red bold]{results.divergent}[/red bold]\n"
       f"  compile_failed:   {results.compile_failed}\n"
-      f"  runner_error:     {results.runner_error}"
+      f"  runner_error:     {results.runner_error}\n"
+      f"  oracle_unavail.:  {results.oracle_unavailable}"
     )
+    if results.oracle_unavailable:
+      pct = 100.0 * results.oracle_unavailable / max(results.total, 1)
+      _console.print(
+        f"  [yellow bold]! {results.oracle_unavailable} case(s) "
+        f"({pct:.0f}%) ran with only ONE oracle[/yellow bold] — "
+        "differential testing did not happen for them. The bpf "
+        "oracle skips silently without root or with "
+        "unprivileged_bpf_disabled set; check "
+        "/proc/sys/kernel/unprivileged_bpf_disabled and run as root."
+      )
     total_findings += len(results.findings_written)
     for path in results.findings_written:
       _console.print(f"  [red]> finding[/red] {path}")
@@ -728,6 +758,238 @@ def kb_theories(kb: Path, status: str | None) -> None:
       f"[{colour}]{doc.status or 'unknown':<10}[/{colour}] {doc.doc_id}\n"
       f"           {doc.title}"
     )
+
+
+@main.command()
+@click.option(
+  "--kb", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f-knowlege-base"), show_default=True,
+  help="Knowledge-base root.",
+)
+@click.option(
+  "--fwl-repo", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f"), show_default=True, help="FWL repo root.",
+)
+@click.option(
+  "--target", type=click.Path(path_type=Path), default=None,
+  help="Program the agent hunts against.",
+)
+@click.option("--fwl-bin", default=None, help="Path to the fwl binary.")
+@click.option(
+  "--model", default="claude-opus-4-7", show_default=True,
+  help="Model for the hunt step.",
+)
+@click.option(
+  "--hunt-turns", default=200, show_default=True,
+  help="Turn budget for the agent. The hunt is the only step that "
+       "can be genuinely novel; turns are its limiting reagent.",
+)
+@click.option(
+  "--budget-usd", default=10.0, show_default=True,
+  help="Soft cap on hunt spend per UTC day.",
+)
+@click.option(
+  "--state-dir", type=click.Path(path_type=Path),
+  default=Path(".state/soak"), show_default=True,
+  help="Where per-day spend tallies live.",
+)
+def soak(
+  kb: Path, fwl_repo: Path, target: Path | None, fwl_bin: str | None,
+  model: str, hunt_turns: int, budget_usd: float, state_dir: Path,
+) -> None:
+  """One soak cycle: preflight, regress, selftest, fuzz, hunt, tune.
+
+  Intended to be driven by a systemd timer. Refuses to run unless the
+  BPF oracle actually executes — an unprivileged soak compares one
+  oracle against itself and reports a wall of green, which is worse
+  than not running at all.
+  """
+  try:
+    bin_path = resolve_fwl_bin(fwl_bin)
+  except FwlNotFound as exc:
+    _console.print(f"[red]{exc}[/red]")
+    sys.exit(1)
+
+  cfg = SoakConfig(
+    kb=kb, fwl_repo=fwl_repo, fwl_bin=bin_path, target=target,
+    model=model, daily_budget_usd=budget_usd, hunt_turns=hunt_turns,
+    state_dir=state_dir,
+  )
+  _console.print(
+    f"[bold]hone soak[/bold]  kb={kb}  fwl={fwl_repo}  uid={os.geteuid()}"
+  )
+  report = run_cycle(cfg)
+
+  for step in report.steps:
+    colour = {
+      "ok": "green", "findings": "red bold",
+      "failed": "red bold", "skipped": "yellow",
+    }.get(step.status, "white")
+    _console.print(
+      f"[{colour}]{step.status:<9}[/{colour}] {step.name:<28} "
+      f"{step.seconds:6.1f}s  {step.detail}"
+    )
+
+  if report.aborted:
+    _console.print(f"\n[red bold]soak aborted[/red bold]: {report.aborted}")
+    sys.exit(78)  # EX_CONFIG
+  _console.print(
+    f"\n[bold]cycle complete[/bold]  findings={report.findings}"
+  )
+  if not report.ok:
+    sys.exit(1)
+
+
+@main.command("soak-report")
+@click.option(
+  "--state-dir", type=click.Path(path_type=Path),
+  default=Path(".state/soak"), show_default=True,
+  help="Soak state root.",
+)
+@click.option(
+  "--kb", type=click.Path(path_type=Path),
+  default=Path("../f-knowlege-base"), show_default=True,
+  help="Knowledge base, for the new-findings count.",
+)
+@click.option(
+  "--day", default=None, help="UTC date YYYY-MM-DD (default: yesterday)."
+)
+@click.option(
+  "--mail-to", default=None,
+  help="Recipient. Without it the digest just prints.",
+)
+def soak_report(
+  state_dir: Path, kb: Path, day: str | None, mail_to: str | None
+) -> None:
+  """Print (or mail) the daily soak digest."""
+  digest = build_digest(state_dir, kb=kb, day=day)
+  _console.print(f"[bold]{digest.subject}[/bold]\n")
+  _console.print(digest.render())
+  if mail_to and not mail_digest(digest, mail_to):
+    _console.print(
+      "\n[yellow]mailer unavailable — digest printed only[/yellow]"
+    )
+
+
+@main.command()
+@click.option(
+  "--fwl-src", type=click.Path(exists=True, path_type=Path),
+  required=True,
+  help="Directory CONTAINING the fwl/ package (e.g. <f-repo>/fwl).",
+)
+@click.option(
+  "--corpus", type=click.Path(exists=True, path_type=Path),
+  required=True, help="Corpus directory to run against each mutant.",
+)
+@click.option(
+  "--only", "only", default=None,
+  help="Run a single mutation by id instead of the whole catalogue.",
+)
+@click.option(
+  "--python", "python_bin", default="python3", show_default=True,
+  help="Interpreter the mutant shim invokes.",
+)
+@click.option(
+  "--timeout", default=900.0, show_default=True,
+  help="Per-corpus-run timeout in seconds.",
+)
+def selftest(
+  fwl_src: Path, corpus: Path, only: str | None,
+  python_bin: str, timeout: float,
+) -> None:
+  """Plant known defects in the compiler; prove the harness sees them.
+
+  Every other hone command asks "is the compiler correct?". This one
+  asks "can this harness tell?" — it introduces real bugs one at a
+  time and reports which ones the corpus catches, and by which
+  oracle. A green run here is what makes a green run anywhere else
+  worth believing.
+
+  Exits non-zero if any mutation went undetected, if a mutation could
+  not be applied, or if the baseline corpus was not green.
+  """
+  chosen = CATALOGUE
+  if only:
+    mut = by_id(only)
+    if mut is None:
+      ids = ", ".join(m.id for m in CATALOGUE)
+      _console.print(f"[red]unknown mutation '{only}'[/red] — {ids}")
+      sys.exit(2)
+    chosen = (mut,)
+
+  _console.print(
+    f"[bold]selftest[/bold]  {len(chosen)} mutation(s)  "
+    f"corpus={corpus}"
+  )
+  try:
+    report = run_selftest(
+      fwl_src, corpus, mutations=chosen,
+      python=python_bin, timeout=timeout,
+    )
+  except FileNotFoundError as exc:
+    _console.print(f"[red]{exc}[/red]")
+    sys.exit(2)
+
+  if not report.baseline_green:
+    _console.print(
+      f"[red bold]baseline is not green[/red bold] "
+      f"({report.baseline_cases} cases) — fix the corpus before "
+      "measuring detection; every mutant would 'fail' for reasons "
+      "that predate the mutation."
+    )
+    sys.exit(1)
+
+  # An unavailable BPF oracle silently caps what is detectable. Say so
+  # up front, loudly, with the fix — a low detection rate below is a
+  # consequence of this, not a property of the compiler.
+  if not report.bpf_available:
+    _console.print(
+      "\n[red bold]>> BPF oracle never ran[/red bold] — "
+      f"{report.bpf_skipped}/{report.baseline_cases} cases skipped "
+      "it. Only interpreter-visible defects can be caught. Run as "
+      "root (BPF_PROG_RUN needs privilege when "
+      "kernel.unprivileged_bpf_disabled is set)."
+    )
+  elif report.bpf_skipped:
+    _console.print(
+      f"[yellow]note[/yellow]: BPF oracle ran on {report.bpf_ran} "
+      f"cases, skipped {report.bpf_skipped}."
+    )
+
+  _console.print("")
+  for res in report.results:
+    if res.status == "detected":
+      tag = "[green]DETECTED[/green]"
+    elif res.status == "undetected":
+      tag = "[red]UNDETECTED[/red]"
+    else:
+      tag = "[yellow]NOT APPLIED[/yellow]"
+    _console.print(f"{tag}  {res.mutation.id}  ({res.seconds:.0f}s)")
+    _console.print(f"          {res.mutation.description}")
+    if res.status == "detected":
+      _console.print(
+        f"          {res.failed_cases}/{res.total_cases} cases failed"
+        f"  caught by: {', '.join(res.caught_by) or 'unknown'}"
+      )
+    if res.detail:
+      _console.print(f"          {res.detail}")
+
+  applied = len(report.applied)
+  _console.print(
+    f"\n[bold]detection rate {len(report.detected)}/{applied}[/bold]"
+    f"  ({report.detection_rate:.0%})"
+  )
+  if report.sound:
+    _console.print(
+      "[green]The harness fails when it should. Green runs mean "
+      "something.[/green]"
+    )
+    return
+  _console.print(
+    "[red bold]This harness cannot see defects it should see.[/red bold]"
+    " Treat any green run as unproven until this passes."
+  )
+  sys.exit(1)
 
 
 if __name__ == "__main__":

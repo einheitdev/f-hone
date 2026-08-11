@@ -63,7 +63,11 @@ def generate(target=None) -> Iterable[Candidate]:
     v6src = _V6[i % len(_V6)]
     v6dst = _V6[(i + 2) % len(_V6)]
     yield Candidate(
-      name=slug(f"xfam v6 noop {v6src}"),
+      # Index-qualified: the address list is shorter than the loop,
+      # so name-by-address collided and the runner — which keys its
+      # batch by filename — silently dropped the earlier case while
+      # still counting it.
+      name=slug(f"xfam v6 noop {i} {v6src}"),
       fw_source=fw,
       pkt_yaml=_body(
         f"cross-family v6 frame is not NAT'd (IPv4-only)", fw,
