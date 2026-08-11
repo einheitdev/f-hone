@@ -12,6 +12,9 @@ Cycle order — the first step is the important one:
   1. regress     the kb corpus
   2. selftest    plant every catalogued defect against both corpora;
                  prove the harness still fails on each
+  2b. bundle     load every object of a multi-zone bundle at once
+                 under one pin root; the only step that can see a
+                 defect in the artifact SET rather than in a program
   3. fuzz        boundary_probing, oracle_divergence,
                  pipeline_equivalence, checksum_verify,
                  conntrack_lifecycle, nat_lifecycle,
@@ -188,6 +191,7 @@ def run_cycle(cfg: SoakConfig) -> SoakReport:
 
   report.steps.append(_step_regress(cfg))
   report.steps.append(_step_selftest(cfg))
+  report.steps.append(_step_bundle(cfg))
   for step in _steps_fuzz(cfg):
     report.steps.append(step)
   report.steps.append(_step_hunt(cfg))
@@ -314,6 +318,66 @@ def _step_selftest(cfg: SoakConfig) -> StepResult:
       detail=f"{detail} — PLANTED DEFECTS SURVIVED: {names}",
     )
   return _timed("selftest", go)
+
+
+def _step_bundle(cfg: SoakConfig) -> StepResult:
+  """Load whole multi-zone bundles; check what crosses zones.
+
+  Its own step rather than part of the selftest because it is a
+  different instrument with a different denominator. Every other step
+  in this cycle runs `fwl test`, which loads ONE object at a time, so
+  a defect that only exists when several objects of a bundle are
+  resident together cannot arise in any of them — which is exactly
+  how one survived 587 corpus cases and eight hunts.
+
+  An environment that cannot run it fails the step. A soak that
+  quietly skipped this would report a wall of green over a class of
+  defect it never looked at, which is the defect this whole harness
+  was built to stop.
+  """
+  def go() -> StepResult:
+    from ..selftest import bundle as bundle_mod
+    from ..selftest.engine import make_shim
+
+    package = cfg.fwl_repo / "fwl" / "fwl"
+    with tempfile.TemporaryDirectory(prefix="hone-soak-bundle-") as tmp:
+      shim = make_shim(Path(tmp), (cfg.fwl_repo / "fwl").resolve(),
+                       "python3")
+      try:
+        results = bundle_mod.run_scenarios(str(shim))
+        mutants = [
+          bundle_mod.run_mutation(package, mut)
+          for mut in bundle_mod.BUNDLE_MUTATIONS
+        ]
+      except bundle_mod.BundleUnavailable as exc:
+        return StepResult(
+          name="bundle", status="failed",
+          detail=(
+            f"whole-bundle load could not run ({exc}) — defects in "
+            "the artifact set went unmeasured this cycle"
+          ),
+        )
+    measured = [r for r in results if not r.control]
+    passing = [r for r in measured if r.passed]
+    caught = [m for m in mutants if m.status == "detected"]
+    detail = (
+      f"{len(passing)}/{len(measured)} scenario(s) passing, "
+      f"mutation detection {len(caught)}/{len(mutants)}"
+    )
+    bad = [r.scenario.id for r in measured if not r.as_expected]
+    bad += [m.mutation.id for m in mutants if not m.as_expected]
+    if not bad:
+      declared = [r for r in measured if r.scenario.open_finding]
+      if declared:
+        detail += (
+          f"; {len(declared)} failing by declaration (open finding)"
+        )
+      return StepResult(name="bundle", status="ok", detail=detail)
+    return StepResult(
+      name="bundle", status="failed",
+      detail=f"{detail} — UNEXPECTED: {', '.join(bad[:4])}",
+    )
+  return _timed("bundle", go)
 
 
 def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:

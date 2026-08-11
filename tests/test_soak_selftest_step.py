@@ -106,3 +106,108 @@ def test_step_reports_the_detection_rate_when_all_detected(
   step = engine._step_selftest(cfg)
   assert step.status == "ok"
   assert "detection 2/2" in step.detail
+
+
+# --- the whole-bundle step -------------------------------------------
+# Its own step, because it is a different instrument. Every other step
+# in a cycle runs `fwl test`, which loads one object at a time; this is
+# the only one that can observe a defect in the artifact SET.
+
+def _patch_bundle(monkeypatch, scenarios, mutants, raises=None):
+  """Route the step's two library calls at scripted outcomes."""
+  from harness.selftest import bundle as bundle_mod
+
+  def scen(*a, **k):
+    if raises:
+      raise bundle_mod.BundleUnavailable(raises)
+    return scenarios
+
+  monkeypatch.setattr(bundle_mod, "run_scenarios", scen)
+  monkeypatch.setattr(
+    bundle_mod, "run_mutation",
+    lambda *a, **k: mutants.pop(0) if mutants else None,
+  )
+  monkeypatch.setattr(
+    bundle_mod, "BUNDLE_MUTATIONS", tuple(list(mutants))
+  )
+
+
+def _scenario(sid: str, **kw):
+  from harness.selftest import bundle as bundle_mod
+  base = dict(
+    id=sid, description="d", policy="p", asserts="isolation",
+    drive_zone="lan", drive_packet=b"x", expect_drive_action="pass",
+  )
+  base.update(kw)
+  return bundle_mod.Scenario(**base)
+
+
+def _bundle_result(sid: str, status: str, **kw):
+  from harness.selftest import bundle as bundle_mod
+  return bundle_mod.BundleResult(
+    scenario=_scenario(sid, **kw), status=status
+  )
+
+
+def test_bundle_step_fails_when_it_cannot_run(tmp_path, monkeypatch):
+  """A skip here would be a wall of green over an unexamined class."""
+  _patch_bundle(monkeypatch, [], [], raises="no bpffs")
+  step = engine._step_bundle(_cfg(tmp_path))
+  assert step.status == "failed"
+  assert "unmeasured" in step.detail
+
+
+def test_bundle_step_ok_when_declared_failures_are_the_only_ones(
+  tmp_path, monkeypatch
+):
+  from harness.selftest import bundle as bundle_mod
+  mut = bundle_mod.BUNDLE_MUTATIONS[0]
+  caught = bundle_mod.BundleMutantResult(
+    mutation=mut, status="detected"
+  )
+  _patch_bundle(
+    monkeypatch,
+    [
+      _bundle_result("shared", "isolated"),
+      _bundle_result("open", "aliased", open_finding="f"),
+    ],
+    [caught],
+  )
+  monkeypatch.setattr(bundle_mod, "BUNDLE_MUTATIONS", (mut,))
+  step = engine._step_bundle(_cfg(tmp_path))
+  assert step.status == "ok"
+  assert "1/2 scenario(s) passing" in step.detail
+  assert "mutation detection 1/1" in step.detail
+  assert "failing by declaration" in step.detail
+
+
+def test_bundle_step_fails_when_a_live_scenario_breaks(
+  tmp_path, monkeypatch
+):
+  from harness.selftest import bundle as bundle_mod
+  mut = bundle_mod.BUNDLE_MUTATIONS[0]
+  _patch_bundle(
+    monkeypatch,
+    [_bundle_result("live", "aliased")],
+    [bundle_mod.BundleMutantResult(mutation=mut, status="detected")],
+  )
+  monkeypatch.setattr(bundle_mod, "BUNDLE_MUTATIONS", (mut,))
+  step = engine._step_bundle(_cfg(tmp_path))
+  assert step.status == "failed"
+  assert "live" in step.detail
+
+
+def test_bundle_step_fails_when_a_planted_defect_survives(
+  tmp_path, monkeypatch
+):
+  from harness.selftest import bundle as bundle_mod
+  mut = bundle_mod.BUNDLE_MUTATIONS[0]
+  _patch_bundle(
+    monkeypatch,
+    [_bundle_result("live", "isolated")],
+    [bundle_mod.BundleMutantResult(mutation=mut, status="undetected")],
+  )
+  monkeypatch.setattr(bundle_mod, "BUNDLE_MUTATIONS", (mut,))
+  step = engine._step_bundle(_cfg(tmp_path))
+  assert step.status == "failed"
+  assert mut.id in step.detail
