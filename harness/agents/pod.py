@@ -85,6 +85,25 @@ The implementation is at ../f/fwl/fwl/. Read it. Look for thin
 abstractions, recent fixes, places where parser/analyzer/interpreter/
 emitter make independent decisions that could drift.
 
+BUT THE COMPILER IS ONE COMPONENT OF A PRODUCT, and it is the only one
+this harness has ever examined. Read ../f-hone/docs/F_SYSTEM_PRIMER.md
+before choosing where to hunt. It covers the daemon (fd), the CLI, the
+API, the contracts between daemon and compiler, what the C++ test
+suite does NOT cover, and what past bugs actually looked like. The
+short version: the Phase-2 soak found all three of its bugs in the
+daemon's hard-coded contracts, hardware validation found seven more of
+which six were invisible to software-only testing, and four of those
+ten were "a component that exists, is unit tested, and is never called
+by anything". None of that is reachable by a .pkt case, and none of it
+has ever been looked at from here.
+
+Two tools give you views the packet oracles cannot:
+  hone emit <policy.fw> --side-by-side --fwl-src ../f/fwl
+      the C the compiler actually generates, for reading against the
+      policy and the spec
+  hone artifact-check --corpus <dir> --fwl-src ../f/fwl
+      structural invariants over that C
+
 You have knowledge-base tools:
 
   mcp__kb__search <query>          prior findings/misses/patterns/theories
