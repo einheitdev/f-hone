@@ -14,15 +14,21 @@ Environment=HONE_TARGET=/opt/f/fwl/examples/dogfood_v02.fw
 Environment=HONE_MODEL=claude-opus-4-7
 Environment=HONE_DAILY_BUDGET_USD=10
 Environment=STATE_DIR=/var/log/f-hone/soak
-ExecStart=/opt/f-hone/scripts/hone-soak.sh
+ExecStart=/opt/f-hone/.venv/bin/hone soak --kb /opt/f-knowlege-base --fwl-repo /opt/f --target /opt/f/fwl/examples/dogfood_v02.fw --state-dir /var/log/f-hone/soak
 
-# Run as the same uid/gid that owns the kb so file writes don't
-# generate permission churn during the soak window.
-User=worker
-Group=worker
+# MUST be root. BPF_PROG_RUN is privileged whenever
+# kernel.unprivileged_bpf_disabled is set, and a skipped oracle does
+# not fail a case — so running this as `worker` produced a soak that
+# compared one oracle against itself and reported a wall of green.
+# The script now preflights the oracle and exits 78 rather than run
+# blind, so a misconfigured unit fails loudly instead of lying.
+User=root
+Group=root
 
 # Hardening — the script reads kb files and writes log entries.
-NoNewPrivileges=true
+# NoNewPrivileges must stay false: it would also block the privilege
+# BPF_PROG_RUN needs.
+NoNewPrivileges=false
 ProtectSystem=strict
 ProtectHome=false
 PrivateTmp=true
