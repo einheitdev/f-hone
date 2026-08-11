@@ -136,6 +136,17 @@ FEATURES: dict[str, tuple[str, Probe]] = {
     "asserts emitted log events",
     lambda doc, raw: _has_expected_key(doc, "log_events"),
   ),
+  "geoip": (
+    "calls geoip() and seeds a country prefix table",
+    lambda doc, raw: "geoip" in _source(doc),
+  ),
+  "icmp": (
+    "sends ICMP or matches pkt.icmp fields",
+    lambda doc, raw: (
+      "icmp" in _source(doc)
+      or any(b in _builders(doc) for b in ("icmp(", "icmp6("))
+    ),
+  ),
   "multi_packet": (
     "runs more than one packet through one loaded program",
     lambda doc, raw: isinstance(doc.get("sequence"), list)

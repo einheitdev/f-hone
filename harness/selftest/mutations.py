@@ -159,6 +159,82 @@ CATALOGUE: tuple[Mutation, ...] = (
     oracle="bpf",
     requires="pipeline_split",
   ),
+  # --- aimed at where the corpus is believed thin -------------------
+  # 11/11 is a ceiling artifact when the same person writes both the
+  # mutations and the cases that catch them. These are chosen the other
+  # way round: pick the places the coverage profile says are thinnest,
+  # and plant a defect there whether or not anything can see it. A
+  # survivor is the useful outcome — it names a real gap. Do NOT
+  # silence one with expect_detected=False.
+  Mutation(
+    id="rate_limit_key_collapsed",
+    description="every flow shares one rate_limit bucket — `per=` is "
+                "ignored, so one noisy source throttles everyone",
+    target="emitter.py",
+    # The two rate_limit emitters share their opening lines verbatim,
+    # so the emitted-C anchor is ambiguous. The bucket-key mapping they
+    # both read from is unique, and mutating it collapses the key for
+    # both paths at once — the same defect, planted one level up.
+    find='  "src_ip": "src_ip",\n  "dst_ip": "dst_ip",',
+    replace='  "src_ip": "0",\n  "dst_ip": "0",',
+    oracle="bpf",
+    requires="rate_limit",
+  ),
+  Mutation(
+    id="nat_reply_mapping_not_installed",
+    description="SNAT never installs the reply mapping — return "
+                "traffic is not de-NATed and the connection is one-way",
+    target="emitter.py",
+    find="""  struct fwl_nat_value rv = {
+    .new_addr = old_saddr, .new_port = bpf_ntohs(sport),
+    .nat_type = FWL_NAT_DNAT,
+  };
+  bpf_map_update_elem(&fwl_nat, &rk, &rv, BPF_ANY);""",
+    replace="""  struct fwl_nat_value rv = {
+    .new_addr = old_saddr, .new_port = bpf_ntohs(sport),
+    .nat_type = FWL_NAT_DNAT,
+  };""",
+    oracle="bpf",
+    requires="nat",
+  ),
+  Mutation(
+    id="geoip_membership_inverted",
+    description="geoip lookup returns true when the prefix is ABSENT "
+                "— every country match is inverted",
+    target="emitter.py",
+    # The v4 and v6 helpers end identically; anchor through the v4
+    # key initialiser above it.
+    find="""    .prefixlen = 32,
+    .ip = bpf_htonl(ip),
+  }};
+  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, &key) != 0;""",
+    replace="""    .prefixlen = 32,
+    .ip = bpf_htonl(ip),
+  }};
+  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, &key) == 0;""",
+    oracle="bpf",
+    requires="geoip",
+  ),
+  Mutation(
+    id="log_event_flags_swapped",
+    description="logged SYN/ACK flags are transposed — every log line "
+                "misreports the direction of the handshake",
+    target="emitter.py",
+    find="ev->flags = (tcp_syn ? 0x01 : 0) | (tcp_ack ? 0x02 : 0);",
+    replace="ev->flags = (tcp_ack ? 0x01 : 0) | (tcp_syn ? 0x02 : 0);",
+    oracle="bpf",
+    requires="log_events",
+  ),
+  Mutation(
+    id="icmp_code_reads_type",
+    description="pkt.icmp.code returns the ICMP type — the two fields "
+                "are indistinguishable",
+    target="emitter.py",
+    find='icmp_reads.append("              icmp_code = icmp->code;")',
+    replace='icmp_reads.append("              icmp_code = icmp->type;")',
+    oracle="bpf",
+    requires="icmp",
+  ),
   Mutation(
     id="interpreter_dnat_keeps_port",
     description="the interpreter's DNAT rewrites the address but not "
