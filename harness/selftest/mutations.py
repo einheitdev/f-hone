@@ -235,6 +235,57 @@ CATALOGUE: tuple[Mutation, ...] = (
     oracle="bpf",
     requires="icmp",
   ),
+  # --- round three: aimed past the cases just added ------------------
+  # Closing the SNAT-install gap put the catalogue back at 16/16, which
+  # means it stopped measuring again. These are aimed at what the new
+  # corpus still does not reach.
+  Mutation(
+    id="conntrack_entry_created_on_drop",
+    description="a DROPPED packet still opens a conntrack entry — a "
+                "rejected connection whitelists its own follow-ups",
+    target="emitter.py",
+    find="    create = ct_create if rule.action == ast.Action.ALLOW else \"\"",
+    replace="    create = ct_create",
+    oracle="bpf",
+    requires="conntrack",
+  ),
+  Mutation(
+    id="nat_ingress_mapping_not_installed",
+    description="DNAT never installs its reply mapping — the backend's "
+                "replies leave with the internal address exposed",
+    target="emitter.py",
+    find="""  struct fwl_nat_value rv = {
+    .new_addr = old_daddr, .new_port = bpf_ntohs(old_dport),
+    .nat_type = FWL_NAT_SNAT,
+  };
+  bpf_map_update_elem(&fwl_nat, &rk, &rv, BPF_ANY);""",
+    replace="""  struct fwl_nat_value rv = {
+    .new_addr = old_daddr, .new_port = bpf_ntohs(old_dport),
+    .nat_type = FWL_NAT_SNAT,
+  };""",
+    oracle="bpf",
+    requires="nat",
+  ),
+  Mutation(
+    id="vlan_priority_off_by_one_shift",
+    description="pkt.vlan_priority shifts by 12 instead of 13 — the "
+                "PCP field is read one bit low",
+    target="emitter.py",
+    find='"        vlan_priority = (bpf_ntohs(vh->tci) >> 13) & 0x7;"',
+    replace='"        vlan_priority = (bpf_ntohs(vh->tci) >> 12) & 0x7;"',
+    oracle="bpf",
+    requires="vlan",
+  ),
+  Mutation(
+    id="conntrack_created_as_invalid",
+    description="new conntrack entries are written with state=3 "
+                "(INVALID) instead of 1 (ESTABLISHED)",
+    target="emitter.py",
+    find=' .packets = 1, .state = 1,\\n"',
+    replace=' .packets = 1, .state = 3,\\n"',
+    oracle="bpf",
+    requires="conntrack",
+  ),
   Mutation(
     id="interpreter_dnat_keeps_port",
     description="the interpreter's DNAT rewrites the address but not "

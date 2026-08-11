@@ -34,8 +34,9 @@ from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
 from .soak.report import build_digest, mail_digest
 from .strategies import (
-  boundary_probing, conntrack_lifecycle, oracle_divergence,
-  checksum_verify, cross_family_nat, pipeline_equivalence,
+  boundary_probing, conntrack_lifecycle, nat_lifecycle,
+  oracle_divergence, checksum_verify, cross_family_nat,
+  pipeline_equivalence,
 )
 from .strategies.runner import run_strategy
 
@@ -49,6 +50,9 @@ _STRATEGIES = {
   # v0.4 § 4.3: multi-packet sequences over one loaded program, the
   # only way to reach the conntrack state machine's transitions.
   "conntrack_lifecycle": conntrack_lifecycle.generate,
+  # Phase 5 NAT: the mapping INSTALL path, only observable
+  # across two packets in one loaded program.
+  "nat_lifecycle": nat_lifecycle.generate,
   # v0.4 § 6.6: run each program single-stage AND split, require
   # byte-identical results. Executed via a dedicated in-process path
   # (see the fuzz command) rather than the standard oracle runner.

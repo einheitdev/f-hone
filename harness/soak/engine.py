@@ -14,7 +14,7 @@ Cycle order — the first step is the important one:
                  prove the harness still fails on each
   3. fuzz        boundary_probing, oracle_divergence,
                  pipeline_equivalence, checksum_verify,
-                 conntrack_lifecycle
+                 conntrack_lifecycle, nat_lifecycle
   4. hunt        the agent — budget-gated
   5. tune        recompute strategy weights
 
@@ -319,7 +319,7 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   """Run each fuzz strategy with a fresh seed."""
   from ..strategies import (
     boundary_probing, checksum_verify, conntrack_lifecycle,
-    oracle_divergence, pipeline_equivalence,
+    nat_lifecycle, oracle_divergence, pipeline_equivalence,
   )
   from ..strategies.runner import run_strategy
 
@@ -367,6 +367,10 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
     lambda: run_gen(
       "conntrack_lifecycle", conntrack_lifecycle.generate()
     ),
+  ))
+  steps.append(_timed(
+    "fuzz:nat_lifecycle",
+    lambda: run_gen("nat_lifecycle", nat_lifecycle.generate()),
   ))
 
   # pipeline_equivalence compares two compilations of one program

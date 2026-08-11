@@ -25,6 +25,7 @@ from harness.strategies import (
   checksum_verify,
   conntrack_lifecycle,
   cross_family_nat,
+  nat_lifecycle,
   oracle_divergence,
 )
 
@@ -55,6 +56,7 @@ STRATEGIES = [
   pytest.param(checksum_verify, id="checksum_verify"),
   pytest.param(cross_family_nat, id="cross_family_nat"),
   pytest.param(conntrack_lifecycle, id="conntrack_lifecycle"),
+  pytest.param(nat_lifecycle, id="nat_lifecycle"),
 ]
 
 
@@ -239,3 +241,55 @@ def test_pkt_body_asserts_what_the_candidate_claims(module):
     if stated != cand.expected_action:
       wrong.append((cand.name, cand.expected_action, stated))
   assert not wrong, f"candidate and .pkt body disagree: {wrong[:5]}"
+
+
+def test_nat_lifecycle_steps_match_the_model():
+  """Replay each NAT sequence through one carried NatState.
+
+  These cases exist to prove the mapping INSTALL path works, so the
+  property that matters is that step 2's de-NAT depends on step 1
+  having installed something — replaying with a fresh NatState per
+  step would pass trivially and prove nothing.
+  """
+  wrong = []
+  for cand in _candidates(nat_lifecycle, limit=48):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+    nat_block = (doc.get("state") or {}).get("nat") or {}
+    masq = nat_block.get("masq_ip")
+    nat = fwl_interp.NatState(
+      masq_ip=(fwl_interp._ipv4_to_int(masq) if masq else None)
+    )
+    for step in doc["sequence"]:
+      fields = fwl_pkt.build_packet(
+        fwl_pkt.parse_builder(step["builder"])
+      ).fields
+      got = fwl_interp.evaluate_full(program, fields, {}, nat=nat)
+      want = step["expected"]["output_packet"]
+      if got.output_packet is None:
+        wrong.append((cand.name, step["name"], "no rewrite fired"))
+        break
+      bad = {
+        k: (v, got.output_packet.get(k))
+        for k, v in want.items() if got.output_packet.get(k) != v
+      }
+      if bad:
+        wrong.append((cand.name, step["name"], bad))
+        break
+  assert not wrong, f"nat_lifecycle contradicts the model: {wrong[:3]}"
+
+
+def test_nat_lifecycle_never_pre_seeds_reply_mappings():
+  """A pre-seeded mapping would defeat the entire point.
+
+  `state.nat.masq_ip` is fine — masquerade needs an address from map
+  state. `state.nat.mappings` is not: it hands step 2 the very thing
+  step 1 is supposed to have created.
+  """
+  for cand in _candidates(nat_lifecycle, limit=48):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    nat_block = (doc.get("state") or {}).get("nat") or {}
+    assert "mappings" not in nat_block, (
+      f"{cand.name} pre-seeds the mapping it is meant to test"
+    )
+    assert len(doc.get("sequence") or []) >= 2, cand.name
