@@ -458,6 +458,38 @@ def test_classify_ignores_control_arms() -> None:
   assert res.status == "undetected"
 
 
+# --- the pin audit ---------------------------------------------------
+
+def test_audit_flags_a_private_map_pinned_globally() -> None:
+  pins = ["conntrack", "fwl_counters", "fwl_nat"]
+  assert bundle.audit_pins(pins, ["lan", "wan"]) == ["fwl_counters"]
+
+
+def test_audit_accepts_a_zone_suffixed_private_map() -> None:
+  pins = ["conntrack", "fwl_counters_lan", "fwl_counters_wan"]
+  assert bundle.audit_pins(pins, ["lan", "wan"]) == []
+
+
+def test_audit_never_flags_genuinely_shared_state() -> None:
+  """conntrack is SUPPOSED to be one map across the bundle."""
+  pins = ["conntrack", "fwl_nat", "fwl_nat_cfg", "fwl_log_events"]
+  assert bundle.audit_pins(pins, ["lan", "wan"]) == []
+
+
+def test_audit_covers_the_private_families_beyond_counters() -> None:
+  """The finding asked for the other pinned maps to get the same
+  question. A scenario set that only drives counters must not be able
+  to report all-clear on a bundle whose rate-limit or geoip maps carry
+  the identical collision."""
+  pins = ["fwl_rl_map_0", "fwl_geoip_1", "fwl_log_sample"]
+  assert bundle.audit_pins(pins, ["lan", "wan"]) == sorted(pins)
+
+
+def test_audit_ignores_devmaps() -> None:
+  """Devmaps are named per DESTINATION zone and are correctly shared."""
+  assert bundle.audit_pins(["fwl_devmap_wan"], ["lan", "wan"]) == []
+
+
 # --- the packet builder ----------------------------------------------
 
 def test_tcp_frame_is_a_well_formed_ipv4_tcp_frame() -> None:

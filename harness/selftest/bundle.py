@@ -144,6 +144,11 @@ class BundleResult:
   pre_probe_action: str = ""
   post_probe_action: str = ""
   detail: str = ""
+  # Every map the bundle actually pinned under the shared root, and
+  # the subset of those that look zone-private but carry no zone
+  # suffix. Reported, never folded into the verdict.
+  pins: tuple[str, ...] = ()
+  global_private_pins: tuple[str, ...] = ()
   # True when this arm is hone's own control (artifacts rewritten
   # zone-private by the harness), not the compiler's own output.
   control: bool = False
@@ -361,9 +366,12 @@ BUNDLE_MUTATIONS: tuple[Mutation, ...] = (
     ),
     target="emitter.py",
     # v0.4 6.2 names conntrack as THE cross-zone state. No corpus
-    # case can see this: one object's conntrack map behaves
-    # identically whether or not it is pinned, and `fwl test` never
-    # has a second object resident to disagree with it.
+    # case can see this, and for a stronger reason than "no case
+    # asserts it": `fwl test` compiles single-object, where
+    # `pinned_shared` is False and `_maybe_pin` is already a no-op,
+    # so the mutated expression's value is never emitted. It is an
+    # equivalent program under that emission mode and a real defect
+    # under the bundle one — which is exactly the gap being named.
     find=(
       "conntrack_decl = _maybe_pin(_CONNTRACK_DECL, pinned_shared) "
       'if uses_ct else ""'
@@ -723,6 +731,44 @@ def _pin_root() -> Path:
   return root
 
 
+# Map families whose CONTENTS are zone-local: their max_entries and
+# the meaning of their slots both come from one zone's own analysis.
+# A pin of one of these under a bundle-global name is the defect class
+# this module exists for — whether or not a scenario happens to drive
+# traffic through it. The finding that motivated the module says
+# plainly that the other pinned maps deserve the same audit as
+# fwl_counters, so the audit runs every time rather than waiting for
+# someone to write a scenario per map.
+_PRIVATE_MAP_PREFIXES = (
+  "fwl_counters", "fwl_rl_map_", "fwl_geoip_", "fwl_log_sample",
+)
+# Genuinely cross-zone state (v0.4 6.2). A bundle-global pin here is
+# correct and is what makes conntrack work across zones at all.
+_SHARED_MAP_NAMES = (
+  "conntrack", "fwl_nat", "fwl_nat_cfg", "fwl_log_events",
+)
+
+
+def audit_pins(pins: list[str], zones: list[str]) -> list[str]:
+  """Pins that look zone-private but carry no zone suffix.
+
+  Structural, and deliberately kept out of the verdict — the verdict
+  stays behavioural. This exists so a scenario set that only drives
+  counters cannot report all-clear on a bundle whose rate-limit or
+  geoip maps have the same collision.
+  """
+  bad: list[str] = []
+  for name in sorted(pins):
+    if name in _SHARED_MAP_NAMES or name.startswith("fwl_devmap_"):
+      continue
+    if not name.startswith(_PRIVATE_MAP_PREFIXES):
+      continue
+    if any(name.endswith(f"_{zone}") for zone in zones):
+      continue
+    bad.append(name)
+  return bad
+
+
 def _drop_pins(root: Path) -> None:
   """Remove every pin this run created, then the directory."""
   try:
@@ -846,6 +892,12 @@ def _load_and_assert(
 
     libbpf_log = cap.finish()
     cap = None
+    try:
+      pins = sorted(p.name for p in root.iterdir())
+    except OSError:
+      pins = []
+    result.pins = tuple(pins)
+    result.global_private_pins = tuple(audit_pins(pins, zones))
     if scenario.asserts == "sharing":
       _assert_sharing(lib, scenario, opened, result, libbpf_log)
     else:

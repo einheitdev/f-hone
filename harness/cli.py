@@ -1574,9 +1574,16 @@ def corpus_mint(
   help="Plant a bundle mutation ('all' or an id) in a copy of the "
        "compiler and report whether the scenarios catch it.",
 )
+@click.option(
+  "--corpus", type=click.Path(exists=True, path_type=Path),
+  multiple=True,
+  help="With --mutate: also run the corpus against the same mutant, "
+       "so 'invisible to one instrument, visible to the other' is a "
+       "measurement rather than an argument. Repeatable.",
+)
 def bundle_check(
   fwl_src: Path, only: str | None, python_bin: str, no_control: bool,
-  mutate: str | None,
+  mutate: str | None, corpus: tuple[Path, ...],
 ) -> None:
   """Load a whole multi-zone bundle at once and check zone isolation.
 
@@ -1632,7 +1639,9 @@ def bundle_check(
         _console.print(f"[red]unknown mutation '{mutate}'[/red] — {ids}")
         sys.exit(2)
       muts = (one,)
-    _run_bundle_mutations(bundle_mod, fwl_src, muts, chosen, python_bin)
+    _run_bundle_mutations(
+      bundle_mod, fwl_src, muts, chosen, python_bin, list(corpus)
+    )
     return
 
   with _tempfile.TemporaryDirectory(prefix="hone-bundle-shim-") as tmp:
@@ -1665,8 +1674,39 @@ def bundle_check(
     sys.exit(1)
 
 
+def _corpus_verdict_for(
+  fwl_src: Path, corpus: list[Path], mut, python_bin: str
+) -> str:
+  """Run the corpus against one mutant; return its status line.
+
+  The point of running it here is negative evidence: a bundle defect
+  that the whole corpus still passes is the measurement behind the
+  claim that a single-object oracle structurally cannot see it. Left
+  as an argument it is just an assertion.
+  """
+  try:
+    rep = run_selftest(
+      fwl_src, corpus, mutations=(mut,), python=python_bin
+    )
+  except FileNotFoundError as exc:
+    return f"corpus run failed: {exc}"
+  if not rep.baseline_green:
+    return (
+      f"corpus baseline is not green ({rep.baseline_cases} cases, "
+      f"{len(rep.unexpected_red)} unexplained) — no corpus verdict"
+    )
+  if not rep.results:
+    return "corpus produced no result"
+  res = rep.results[0]
+  return (
+    f"corpus: {res.status.upper()} "
+    f"({res.failed_cases}/{rep.baseline_cases} cases failed)"
+  )
+
+
 def _run_bundle_mutations(
-  bundle_mod, fwl_src: Path, muts, scenarios, python_bin: str
+  bundle_mod, fwl_src: Path, muts, scenarios, python_bin: str,
+  corpus: list[Path] | None = None,
 ) -> None:
   """Plant each bundle mutation and report whether it was caught."""
   package = (fwl_src / "fwl").resolve()
@@ -1706,6 +1746,19 @@ def _run_bundle_mutations(
       _console.print(
         f"            {arm.scenario.id}: {arm.status}", markup=False
       )
+    if corpus:
+      line = _corpus_verdict_for(fwl_src, corpus, mut, python_bin)
+      colour = "red" if "UNDETECTED" in line else "yellow"
+      _console.print(f"          [{colour}]{line}[/{colour}]")
+      if "UNDETECTED" in line:
+        _console.print(
+          "          not an assertion gap and not a case gap: `fwl "
+          "test` compiles every policy single-object, so the pinning "
+          "the mutation removes is never emitted there at all. A "
+          "whole emission mode of the compiler is unreachable from "
+          "the corpus, which is what this section covers — measured "
+          "here rather than argued."
+        )
   caught = [r for r in outcomes if r.status == "detected"]
   _console.print(
     f"\n[bold]bundle mutation detection {len(caught)}/{len(outcomes)}"
@@ -1741,6 +1794,23 @@ def _render_bundle_results(results) -> None:
         for zone, slots in sorted(res.counters.items())
       )
       _console.print(f"          counters after drive: {counts}")
+    if res.pins:
+      _console.print(
+        f"          pinned under the shared root: "
+        f"{', '.join(res.pins)}", markup=False
+      )
+    if res.global_private_pins:
+      # Structural, and not the verdict — but a scenario set that
+      # only drives counters must not be able to report all-clear on
+      # a bundle whose rate-limit or geoip maps carry the same
+      # collision. This is the audit the finding asked for.
+      _console.print(
+        "          [yellow]zone-private map(s) pinned under a "
+        "bundle-global name[/yellow]: "
+        + ", ".join(res.global_private_pins)
+        + " — same defect class as the counters case, whether or "
+        "not a scenario drives traffic through them"
+      )
     if res.detail:
       # markup off: details quote libbpf and carry map ids, and a
       # console that swallows `[...]` as a style tag would silently
