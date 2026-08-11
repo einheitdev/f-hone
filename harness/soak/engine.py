@@ -10,7 +10,8 @@ Cycle order — the first step is the important one:
 
   0. preflight   refuse to run at all unless BOTH oracles work
   1. regress     the kb corpus
-  2. selftest    plant a defect; prove the harness still fails
+  2. selftest    plant every catalogued defect against both corpora;
+                 prove the harness still fails on each
   3. fuzz        boundary_probing, oracle_divergence,
                  pipeline_equivalence, checksum_verify
   4. hunt        the agent — budget-gated
@@ -34,7 +35,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..oracles.bpf_runner import run_corpus
-from ..selftest import by_id, run_selftest
+from ..selftest import run_selftest
 
 _PROBE_PKT = """name: oracle availability probe
 source_fw: |
@@ -71,6 +72,10 @@ class SoakConfig:
   daily_budget_usd: float = 10.0
   hunt_turns: int = 200
   state_dir: Path = Path(".state/soak")
+  # Corpus roots the selftest measures detection against. Empty means
+  # "the compiler's corpus and the knowledge base's" — see
+  # _selftest_corpora.
+  selftest_corpora: list[Path] = field(default_factory=list)
   # Candidate counts per fuzz strategy.
   divergence_count: int = 1000
   pipeline_count: int = 400
@@ -248,27 +253,63 @@ def _step_regress(cfg: SoakConfig) -> StepResult:
   return _timed("regress", go)
 
 
+def _selftest_corpora(cfg: SoakConfig) -> list[Path]:
+  """Corpus roots the selftest measures detection against.
+
+  Both, always. The compiler's corpus and the knowledge base's cover
+  different surfaces — NAT and the hunt's own cases live in one, the
+  v0.4 language cases in the other — and measuring against either
+  alone reports the other's gaps as the harness's blind spots.
+  """
+  if cfg.selftest_corpora:
+    return [p for p in cfg.selftest_corpora if p.exists()]
+  roots = [
+    cfg.fwl_repo / "fwl" / "tests" / "corpus",
+    cfg.kb / "corpus",
+  ]
+  return [p for p in roots if p.exists()]
+
+
 def _step_selftest(cfg: SoakConfig) -> StepResult:
-  """Plant one defect and confirm the harness still notices."""
+  """Plant every catalogued defect; confirm the harness still notices.
+
+  This used to plant one mutation against the 1-case smoke corpus,
+  which proved only that `fwl test` still runs. The cycle's whole
+  claim to meaning rests on this step: if the harness cannot fail on
+  a known defect, nothing else it reports today is evidence.
+  """
   def go() -> StepResult:
-    smoke = cfg.fwl_repo / "fwl" / "tests" / "corpus" / "00_smoke"
-    mut = by_id("action_swap")
-    if mut is None or not smoke.exists():
+    roots = _selftest_corpora(cfg)
+    if not roots:
       return StepResult(
-        name="selftest", status="skipped", detail="no smoke corpus"
+        name="selftest", status="failed",
+        detail=(
+          "no corpus found — detection is unmeasured, so treat this "
+          "cycle's green steps as unproven"
+        ),
       )
-    rep = run_selftest(
-      cfg.fwl_repo / "fwl", smoke, mutations=(mut,), timeout=600.0
+    rep = run_selftest(cfg.fwl_repo / "fwl", roots, timeout=1800.0)
+    if not rep.baseline_green:
+      return StepResult(
+        name="selftest", status="failed",
+        detail=(
+          f"baseline corpus not green ({rep.baseline_cases} cases) — "
+          "detection cannot be measured against it"
+        ),
+      )
+    detail = (
+      f"detection {len(rep.detected)}/{len(rep.measurable)} over "
+      f"{rep.baseline_cases} cases"
     )
-    caught = bool(rep.detected)
+    problems = [r for r in rep.results if not r.as_expected]
+    if not problems:
+      return StepResult(name="selftest", status="ok", detail=detail)
+    names = ", ".join(
+      f"{r.mutation.id}:{r.status}" for r in problems[:4]
+    )
     return StepResult(
-      name="selftest",
-      status="ok" if caught else "failed",
-      detail=(
-        "planted defect detected — the harness can still fail"
-        if caught else
-        "PLANTED DEFECT SURVIVED — every result this cycle is suspect"
-      ),
+      name="selftest", status="failed",
+      detail=f"{detail} — PLANTED DEFECTS SURVIVED: {names}",
     )
   return _timed("selftest", go)
 

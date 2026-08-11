@@ -100,7 +100,8 @@ def build_server(kb_root: Path):
   )
   async def theories(args: dict[str, Any]) -> dict[str, Any]:
     status = args.get("status") or None
-    docs = index.by_kind("theory", status=status)[: int(args.get("limit") or 20)]
+    limit = int(args.get("limit") or 20)
+    docs = index.by_kind("theory", status=status)[:limit]
     if not docs:
       return _text(
         f"No theories recorded{' with status ' + status if status else ''}."

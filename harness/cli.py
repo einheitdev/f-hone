@@ -29,6 +29,7 @@ from .oracles.fwl_subprocess import FwlNotFound, resolve_fwl_bin
 from .kb import STATUSES, KnowledgeIndex
 from .reporting.console import format_corpus_results
 from .selftest import CATALOGUE, by_id, run_selftest
+from .selftest import coverage as selftest_coverage
 from .soak import SoakConfig, run_cycle
 from .soak.report import build_digest, mail_digest
 from .strategies import (
@@ -879,7 +880,10 @@ def soak_report(
 )
 @click.option(
   "--corpus", type=click.Path(exists=True, path_type=Path),
-  required=True, help="Corpus directory to run against each mutant.",
+  required=True, multiple=True,
+  help="Corpus directory to run against each mutant. Repeatable — "
+       "pass every corpus the harness claims to be covered by, or "
+       "the ones you leave out report their gaps as this one's.",
 )
 @click.option(
   "--only", "only", default=None,
@@ -894,7 +898,7 @@ def soak_report(
   help="Per-corpus-run timeout in seconds.",
 )
 def selftest(
-  fwl_src: Path, corpus: Path, only: str | None,
+  fwl_src: Path, corpus: tuple[Path, ...], only: str | None,
   python_bin: str, timeout: float,
 ) -> None:
   """Plant known defects in the compiler; prove the harness sees them.
@@ -919,11 +923,11 @@ def selftest(
 
   _console.print(
     f"[bold]selftest[/bold]  {len(chosen)} mutation(s)  "
-    f"corpus={corpus}"
+    f"corpus={', '.join(str(c) for c in corpus)}"
   )
   try:
     report = run_selftest(
-      fwl_src, corpus, mutations=chosen,
+      fwl_src, list(corpus), mutations=chosen,
       python=python_bin, timeout=timeout,
     )
   except FileNotFoundError as exc:
@@ -956,12 +960,26 @@ def selftest(
       f"cases, skipped {report.bpf_skipped}."
     )
 
+  # Cases no oracle can observe are not passes. They are reported
+  # every run, whether or not a mutation happens to depend on them,
+  # because the number only ever grows quietly.
+  if report.bpf_unobservable:
+    _console.print(
+      f"[yellow]>> {report.bpf_unobservable} case(s) have no "
+      "behavioral oracle[/yellow] — the program loaded and the "
+      "verifier accepted it, but BPF_PROG_RUN cannot observe where "
+      "a redirect went. Root does not fix this; only the wire oracle "
+      "(f-rig bench) can."
+    )
+
   _console.print("")
   for res in report.results:
     if res.status == "detected":
       tag = "[green]DETECTED[/green]"
     elif res.status == "undetected":
       tag = "[red]UNDETECTED[/red]"
+    elif res.status == "no_coverage":
+      tag = "[magenta]NO COVERAGE[/magenta]"
     else:
       tag = "[yellow]NOT APPLIED[/yellow]"
     _console.print(f"{tag}  {res.mutation.id}  ({res.seconds:.0f}s)")
@@ -971,25 +989,143 @@ def selftest(
         f"          {res.failed_cases}/{res.total_cases} cases failed"
         f"  caught by: {', '.join(res.caught_by) or 'unknown'}"
       )
+    elif res.status == "undetected" and res.covering_cases > 0:
+      _console.print(
+        f"          {res.covering_cases} case(s) exercise "
+        f"'{res.mutation.requires}' and none noticed — the "
+        "assertions, not the coverage, are the gap"
+      )
     if res.detail:
       _console.print(f"          {res.detail}")
 
-  applied = len(report.applied)
+  measurable = len(report.measurable)
   _console.print(
-    f"\n[bold]detection rate {len(report.detected)}/{applied}[/bold]"
-    f"  ({report.detection_rate:.0%})"
+    f"\n[bold]detection rate {len(report.detected)}/{measurable}"
+    f"[/bold]  ({report.detection_rate:.0%})"
+    f"  over {report.baseline_cases} corpus cases"
   )
+  if report.uncovered:
+    ids = ", ".join(r.mutation.id for r in report.uncovered)
+    _console.print(
+      f"[magenta]{len(report.uncovered)} mutation(s) excluded from "
+      f"that rate — the corpus cannot see them at all[/magenta]: {ids}"
+    )
   if report.sound:
     _console.print(
       "[green]The harness fails when it should. Green runs mean "
       "something.[/green]"
     )
     return
+  # Two different failures, two different fixes. Saying "the harness
+  # is blind" when the real problem is "this corpus has no such case"
+  # sends the reader to the wrong file.
+  if len(report.uncovered) == len(
+    [r for r in report.results if not r.as_expected]
+  ):
+    _console.print(
+      "[magenta bold]This corpus cannot exercise every defect in the "
+      "catalogue.[/magenta bold] Nothing here is evidence about the "
+      "listed surfaces — add cases, or run against a corpus that has "
+      "them, before reading this as coverage."
+    )
+    sys.exit(1)
   _console.print(
     "[red bold]This harness cannot see defects it should see.[/red bold]"
     " Treat any green run as unproven until this passes."
   )
   sys.exit(1)
+
+
+@main.command("corpus-coverage")
+@click.option(
+  "--corpus", type=click.Path(exists=True, path_type=Path),
+  required=True, multiple=True,
+  help="Corpus directory to profile. Repeatable.",
+)
+def corpus_coverage(corpus: tuple[Path, ...]) -> None:
+  """What a corpus is able to observe, before any oracle runs.
+
+  Answers the question that makes an undetected mutation readable:
+  does the corpus exercise this construct at all? Needs no privilege
+  and no compiler, so it is the cheap check to run before spending
+  half an hour of BPF runs discovering the corpus was never looking.
+  """
+  cov = selftest_coverage.scan(list(corpus))
+  _console.print(
+    f"\n[bold]corpus coverage[/bold]  {cov.cases} case(s) across "
+    f"{len(corpus)} root(s)\n"
+  )
+  for name, (label, _) in selftest_coverage.FEATURES.items():
+    n = cov.count(name)
+    colour = "green" if n else "red bold"
+    _console.print(f"  [{colour}]{n:>5}[/{colour}]  {name:<16} {label}")
+  needed = {m.requires for m in CATALOGUE if m.requires}
+  blind = sorted(f for f in needed if not cov.count(f))
+  if blind:
+    _console.print(
+      f"\n[red bold]{len(blind)} feature(s) the mutation catalogue "
+      f"depends on have zero cases[/red bold]: {', '.join(blind)}"
+    )
+  if cov.unparsed:
+    _console.print(
+      f"\n[yellow]{len(cov.unparsed)} .pkt file(s) did not parse[/yellow]"
+      " — their coverage is unknown, not zero:"
+    )
+    for path in cov.unparsed[:10]:
+      _console.print(f"    {path}")
+
+
+@main.command("corpus-mint")
+@click.option(
+  "--strategy", required=True,
+  type=click.Choice(sorted(_STRATEGIES)),
+  help="Generator whose candidates become corpus cases.",
+)
+@click.option(
+  "--out", type=click.Path(path_type=Path), required=True,
+  help="Directory to write .pkt files into (created if absent).",
+)
+@click.option(
+  "--count", default=32, show_default=True,
+  help="How many candidates to keep.",
+)
+@click.option(
+  "--stride", default=1, show_default=True,
+  help="Take every Nth candidate, so a keep of 32 spans the whole "
+       "sweep instead of clustering at its start.",
+)
+@click.option("--prefix", default="", help="Filename prefix.")
+def corpus_mint(
+  strategy: str, out: Path, count: int, stride: int, prefix: str
+) -> None:
+  """Freeze fuzz-strategy candidates into a permanent corpus.
+
+  A strategy run is ephemeral: it proves something today and leaves
+  nothing behind that a future regression run can trip over. Minting
+  turns a slice of one into .pkt files that live in a corpus forever,
+  which is how a fuzzed surface becomes a covered one.
+
+  The minted cases are NOT verified here — run `fwl test` on the
+  output directory before committing it, and drop anything that
+  fails: a corpus case asserting the wrong thing is worse than none.
+  """
+  gen = _STRATEGIES[strategy]
+  out.mkdir(parents=True, exist_ok=True)
+  written = 0
+  for i, cand in enumerate(gen()):
+    if i % max(stride, 1):
+      continue
+    if written >= count:
+      break
+    (out / f"{prefix}{cand.name}.pkt").write_text(
+      cand.pkt_yaml, encoding="utf-8"
+    )
+    written += 1
+  _console.print(
+    f"minted [bold]{written}[/bold] case(s) from {strategy} into {out}\n"
+    "[yellow]verify before committing[/yellow]: fwl test "
+    f"{out}"
+  )
 
 
 if __name__ == "__main__":

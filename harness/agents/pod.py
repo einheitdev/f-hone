@@ -311,7 +311,7 @@ async def hunt(
 
   if target is None:
     user_prompt = (
-      f"Hunt for bugs in the FWL v0.1 compiler. Knowledge base: "
+      f"Hunt for bugs in the FWL v0.4 compiler. Knowledge base: "
       f"{kb_root}. Working dir: {cwd}. Budget: {max_turns} turns. "
       f"Begin."
     )

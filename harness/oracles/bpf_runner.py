@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 from .fwl_subprocess import FwlInvocation, run_fwl
 
@@ -74,6 +75,43 @@ def run_corpus(
     fwl_bin, "test", str(corpus_dir), timeout=timeout
   )
   return _parse_run_output(inv)
+
+
+def run_corpora(
+  fwl_bin: str,
+  corpus_dirs: Sequence[Path],
+  timeout: float = 600.0,
+) -> CorpusVerdict:
+  """Run several corpus roots and merge them into one verdict.
+
+  `fwl test` takes a single directory, but the corpus that describes
+  FWL's behavior is split across repos — the compiler's own
+  `fwl/tests/corpus` and the knowledge base's, which cover different
+  surfaces. A caller measuring against one of them alone inherits the
+  other's blind spots without being told; merging here means a
+  selftest can span both without either repo having to move.
+
+  The returned `invocation` is the last one, kept so a caller can
+  still see raw output on failure. Timeout applies per root.
+  """
+  roots = list(corpus_dirs)
+  if not roots:
+    raise ValueError("run_corpora needs at least one corpus root")
+  if len(roots) == 1:
+    return run_corpus(fwl_bin, roots[0], timeout=timeout)
+  cases: list[CaseVerdict] = []
+  total = 0
+  passed = 0
+  inv = None
+  for root in roots:
+    verdict = run_corpus(fwl_bin, root, timeout=timeout)
+    cases.extend(verdict.cases)
+    total += verdict.total
+    passed += verdict.passed
+    inv = verdict.invocation
+  return CorpusVerdict(
+    cases=cases, total=total, passed=passed, invocation=inv
+  )
 
 
 def _parse_run_output(inv: FwlInvocation) -> CorpusVerdict:

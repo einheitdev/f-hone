@@ -117,6 +117,51 @@ def test_expected_action_matches_the_model(module):
   )
 
 
+def test_checksum_verify_output_packet_matches_the_model():
+  """`expected.output_packet` is what engages the checksum check.
+
+  fwl only validates a rewritten frame's IP/L4 checksums when the case
+  asserts output_packet, so a generator that gets the post-rewrite
+  5-tuple wrong does not merely produce a noisy case — it produces one
+  that fails for the wrong reason and gets deleted, taking the
+  checksum coverage with it. Compare the claim against the model.
+  """
+  wrong = []
+  for cand in _candidates(checksum_verify):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    want = (doc.get("expected") or {}).get("output_packet")
+    builder = ((doc.get("test_packet") or {}).get("builder"))
+    if not want or not builder or doc.get("state"):
+      continue  # stateful families need a seeded NAT table
+    program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+    fields = fwl_pkt.build_packet(fwl_pkt.parse_builder(builder)).fields
+    got = fwl_interp.evaluate_full(program, fields).output_packet
+    if got is None:
+      wrong.append((cand.name, "no rewrite fired", want))
+      continue
+    for key, value in want.items():
+      if got.get(key) != value:
+        wrong.append((cand.name, key, f"want {value} got {got.get(key)}"))
+  assert not wrong, f"output_packet claims contradict the model: {wrong[:5]}"
+
+
+def test_checksum_verify_covers_every_nat_family():
+  """A prefix of the stream must span all five families.
+
+  The generator is sampled by prefix and by stride (`hone corpus-mint`
+  freezes the first N), so a sequential layout would mint 32 SNAT
+  cases and call the NAT surface covered.
+  """
+  tags = set()
+  for cand in itertools.islice(checksum_verify.generate(), 20):
+    tags.update(cand.tags)
+  for expected in ("masquerade", "denat", "vlan"):
+    assert expected in tags, (
+      f"no {expected} case in the first 20 candidates — a minted "
+      "corpus would miss the family entirely"
+    )
+
+
 @pytest.mark.parametrize("module", STRATEGIES)
 def test_strategy_produces_distinct_programs(module):
   """Guard against a generator that only varies the packet.

@@ -41,6 +41,12 @@ class Mutation:
   replace: str
   # Oracle expected to notice: "interpreter", "bpf", or "either".
   oracle: str
+  # Corpus feature a case must exercise to have any chance of seeing
+  # this defect — a key of selftest.coverage.FEATURES. When the corpus
+  # contains zero such cases the result is reported as `no_coverage`,
+  # naming the missing feature, instead of the far more flattering
+  # "undetected". Empty means "any case could see it".
+  requires: str = ""
   # False for defects the current corpus is not expected to cover;
   # they still run, and an undetected result is a coverage gap
   # rather than a harness failure.
@@ -65,6 +71,7 @@ CATALOGUE: tuple[Mutation, ...] = (
     find="if (cur >= {mod.threshold}) {{\n      {ct_create}return {ret};",
     replace="if (cur > {mod.threshold}) {{\n      {ct_create}return {ret};",
     oracle="bpf",
+    requires="rate_limit",
   ),
   Mutation(
     id="ip_csum_unfolded",
@@ -74,6 +81,7 @@ CATALOGUE: tuple[Mutation, ...] = (
     find="ip->check = ~fwl_csum_fold(sum);",
     replace="ip->check = fwl_csum_fold(sum);",
     oracle="bpf",
+    requires="output_packet",
   ),
   Mutation(
     id="nat_csum_delta_inverted",
@@ -83,6 +91,83 @@ CATALOGUE: tuple[Mutation, ...] = (
     find="if (old_saddr == new_saddr) return;",
     replace="if (old_saddr != new_saddr) return;",
     oracle="bpf",
+    requires="output_packet",
+  ),
+  # --- v0.4 surfaces -------------------------------------------------
+  # Everything above predates v0.4. The mutations below plant defects
+  # in the constructs the language gained since — conntrack, VLAN,
+  # zones/redirect, IPv6, the pipeline splitter, and the interpreter's
+  # own NAT model — so the corpus is measured against the surface it
+  # actually has to defend rather than the one it had a year ago.
+  Mutation(
+    id="conntrack_reverse_lookup_dropped",
+    description="conntrack probes only the forward 5-tuple — reply "
+                "traffic classifies as NEW instead of established",
+    target="emitter.py",
+    find="if (!_ct_v) _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);",
+    replace="if (0) _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);",
+    oracle="bpf",
+    requires="conntrack",
+  ),
+  Mutation(
+    id="conntrack_invalid_inverted",
+    description="the INVALID classification fires on SYN instead of "
+                "on a SYN-less TCP miss",
+    target="emitter.py",
+    find="} else if (proto == IPPROTO_TCP && !tcp_syn) {",
+    replace="} else if (proto == IPPROTO_TCP && tcp_syn) {",
+    oracle="bpf",
+    requires="conntrack",
+  ),
+  Mutation(
+    id="vlan_id_byte_order",
+    description="pkt.vlan_id read without ntohs — the tag is matched "
+                "byte-swapped",
+    target="emitter.py",
+    find='"        vlan_id = bpf_ntohs(vh->tci) & 0x0FFF;"',
+    replace='"        vlan_id = (vh->tci) & 0x0FFF;"',
+    oracle="bpf",
+    requires="vlan",
+  ),
+  Mutation(
+    id="zone_redirect_to_pass",
+    description="`redirect to <zone>` emits XDP_PASS instead of "
+                "bpf_redirect_map — the packet never leaves the zone",
+    target="emitter.py",
+    find='return f"bpf_redirect_map(&fwl_devmap_{zone}, 0, 0)"',
+    replace='return "XDP_PASS"',
+    oracle="bpf",
+    requires="zone_redirect",
+  ),
+  Mutation(
+    id="ipv6_low_word_aliased",
+    description="src_ip6 low half reads word 2 twice — two distinct "
+                "IPv6 addresses compare equal",
+    target="emitter.py",
+    find='"bpf_ntohl(ip6->saddr.s6_addr32[3]);"',
+    replace='"bpf_ntohl(ip6->saddr.s6_addr32[2]);"',
+    oracle="bpf",
+    requires="ipv6",
+  ),
+  Mutation(
+    id="pipeline_stage_skipped",
+    description="a split pipeline tail-calls stage n+2 — one whole "
+                "stage of rules is never evaluated",
+    target="emitter.py",
+    find="f\"  bpf_tail_call(ctx, &fwl_stages, {stage.index + 1});\\n\"",
+    replace="f\"  bpf_tail_call(ctx, &fwl_stages, {stage.index + 2});\\n\"",
+    oracle="bpf",
+    requires="pipeline_split",
+  ),
+  Mutation(
+    id="interpreter_dnat_keeps_port",
+    description="the interpreter's DNAT rewrites the address but not "
+                "the port — the two oracles model NAT differently",
+    target="interpreter.py",
+    find='    if nat_port is not None:\n      work["dst_port"] = nat_port',
+    replace='    if nat_port is None:\n      work["dst_port"] = nat_port',
+    oracle="interpreter",
+    requires="output_packet",
   ),
 )
 

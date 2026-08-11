@@ -70,7 +70,7 @@ def generate(target=None) -> Iterable[Candidate]:
       name=slug(f"xfam v6 noop {i} {v6src}"),
       fw_source=fw,
       pkt_yaml=_body(
-        f"cross-family v6 frame is not NAT'd (IPv4-only)", fw,
+        "cross-family v6 frame is not NAT'd (IPv4-only)", fw,
         f'tcp6(src_ip="{v6src}", dst_ip="{v6dst}", '
         f'src_port={sport}, dst_port={dport}, syn=true)',
         "allow"),
