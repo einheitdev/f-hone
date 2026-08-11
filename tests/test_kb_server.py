@@ -136,3 +136,33 @@ def test_record_theory_requires_title_and_hypothesis(tmp_path):
   from harness.kb.server import apply_record_theory
   out = apply_record_theory(tmp_path, {"title": "t"})["content"][0]["text"]
   assert "required" in out
+
+
+def test_theory_title_comes_from_its_heading(tmp_path):
+  """Theories carry no `title:` in frontmatter — the title is the body
+  heading. Falling back to the filename made `hone kb theories` print
+  the doc_id twice and no summary, so an agent deciding whether to
+  continue a theory learned nothing without a read call apiece.
+  """
+  from harness.kb.index import KnowledgeIndex
+  from harness.kb.theories import TheoryDraft, write_theory
+
+  for sub in ("findings", "misses", "patterns", "theories"):
+    (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+  write_theory(tmp_path, TheoryDraft(
+    title="conntrack entry survives a drop", hypothesis="h",
+  ))
+  doc = KnowledgeIndex.load(tmp_path).by_kind("theory")[0]
+  assert doc.title == "conntrack entry survives a drop"
+  assert doc.title != doc.doc_id
+
+
+def test_frontmatter_title_still_wins(tmp_path):
+  (tmp_path / "findings").mkdir(parents=True)
+  (tmp_path / "findings" / "f.md").write_text(
+    "---\nid: finding/x\ntitle: from frontmatter\n---\n# from heading\n",
+    encoding="utf-8",
+  )
+  from harness.kb.index import KnowledgeIndex
+  doc = KnowledgeIndex.load(tmp_path).by_kind("finding")[0]
+  assert doc.title == "from frontmatter"

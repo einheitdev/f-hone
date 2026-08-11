@@ -81,6 +81,23 @@ class Hit:
   score: float
 
 
+def _heading(body: str) -> str:
+  """The document's first markdown `# ` heading, or "".
+
+  Theory documents carry no `title:` in their frontmatter — the title
+  is the heading in the body. Without this the title fell back to the
+  filename, which for a theory equals its doc_id, so `hone kb
+  theories` printed the same id twice and no summary. An agent listing
+  open theories to decide whether to continue one therefore learned
+  nothing without a `read` call per theory, which is exactly the
+  friction that makes it write a fresh theory instead.
+  """
+  for line in body.splitlines():
+    if line.startswith("# "):
+      return line[2:].strip()
+  return ""
+
+
 def _parse(path: Path, kind: str) -> Doc | None:
   """Parse one markdown file. Returns None if it isn't a kb document.
 
@@ -113,7 +130,9 @@ def _parse(path: Path, kind: str) -> Doc | None:
       tags.extend(str(v) for v in value)
 
   doc_id = str(fm.get("id") or path.stem)
-  title = str(fm.get("title") or fm.get("summary") or path.stem)
+  title = str(
+    fm.get("title") or fm.get("summary") or _heading(body) or path.stem
+  )
   status = str(fm.get("status") or "")
 
   # Frontmatter values are searchable too — a query for "conntrack" should
