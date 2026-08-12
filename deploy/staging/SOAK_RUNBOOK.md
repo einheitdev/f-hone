@@ -40,8 +40,10 @@ sudo install -m 0644 /tmp/soak-staging/fd.service /etc/systemd/system/
 sudo install -m 0644 /tmp/soak-staging/hone-soak.service /etc/systemd/system/
 sudo install -m 0644 /tmp/soak-staging/hone-soak.timer /etc/systemd/system/
 
-sudo install -m 0755 /tmp/soak-staging/hone-soak.sh /opt/f-hone/scripts/
-sudo install -m 0755 /tmp/soak-staging/hone-soak-summary.sh /opt/f-hone/scripts/
+# NOTE: hone-soak.sh and hone-soak-summary.sh no longer exist. The
+# cycle is `hone soak` (Python) and the digest is `hone
+# soak-report`; the shell versions were deleted, deliberately,
+# because their control flow lived in trap handlers and awk.
 ```
 
 ## 2. Compile the initial bundle
@@ -85,11 +87,35 @@ systemctl list-timers hone-soak.timer
 ```
 
 The first tick fires 5 minutes after the timer is enabled, then
-every 30 minutes thereafter. Tail the first run:
+every 90 minutes thereafter. One cycle takes 75-90 minutes on a
+4-vCPU host, so expect roughly one cycle per tick and no idle gap.
+Tail the first run:
 
 ```sh
 sudo journalctl -u hone-soak.service -f
 ```
+
+## 4b. Confirm the run is measuring something
+
+Two lines of the first tick's output decide whether the rest of
+the weekend means anything. Read them before walking away:
+
+- `preflight  ok` — if it says `failed` the service exits 78 and
+  NOTHING ran. The cause is always the same: BPF_PROG_RUN needs
+  root here, so `User=` must be root. A soak running as `worker`
+  compares one oracle against itself.
+- `selftest   ok   detection N/M over K cases` — this is the
+  cycle's licence to report green. If planted defects survived,
+  every other green step this weekend is unproven.
+
+And one that decides whether the weekend produced PROGRESS rather
+than only absence of failure:
+
+- `coverage   ok   N branch outcome(s) never taken; ...; delta D`
+  — D is the only number in the cycle that can move. A weekend of
+  `delta 0` means the generators have saturated and more hours buy
+  more of the same; that is a result, and it is the one worth
+  acting on.
 
 ## 5. The first-hour watch
 
@@ -121,7 +147,8 @@ Once the first hour is clean, the soak is autonomous. Check daily:
 
 ```sh
 ls -lt /var/log/f-hone/soak/$(date -u +%Y-%m-%d)/  # tick logs
-cat /var/log/f-hone/soak/$(date -u +%Y-%m-%d)/spend.txt   # spend so far
+cat /var/log/f-hone/soak/$(date -u +%Y-%m-%d)/spend.json  # spend so far
+cat /var/log/f-hone/soak/branch_coverage.json             # coverage
 ```
 
 Or set `OPERATOR_EMAIL` in `/etc/default/hone-soak` so the

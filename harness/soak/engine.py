@@ -15,11 +15,17 @@ Cycle order — the first step is the important one:
   2b. bundle     load every object of a multi-zone bundle at once
                  under one pin root; the only step that can see a
                  defect in the artifact SET rather than in a program
+  2c. coverage   which branches of the emitted program the corpus
+                 reached — the only step whose result is a NUMBER
+                 THAT CAN MOVE. Everything else is pass/fail, so a
+                 week of green cycles reads the same whether the
+                 corpus grew or not.
   3. fuzz        boundary_probing, oracle_divergence,
                  pipeline_equivalence, checksum_verify,
                  conntrack_lifecycle, nat_lifecycle,
-                 metamorphic
-  4. hunt        the agent — budget-gated
+                 rate_limit_lifecycle, zone_dispatch, truncation,
+                 rate_limit_exhaustion, nat_edges, metamorphic
+  4. hunt        the agent — budget-gated, focus rotated
   5. tune        recompute strategy weights
 
 Preflight exists because the failure it catches is invisible: a
@@ -85,6 +91,16 @@ class SoakConfig:
   divergence_count: int = 1000
   pipeline_count: int = 400
   checksum_count: int = 300
+  # Run the branch-coverage sweep every Nth cycle (0 disables it).
+  # ~8 minutes for 1127 cases, so hourly is affordable; the option
+  # exists so a short cycle can still be a short cycle.
+  coverage_every: int = 1
+  # Fraction of hunt cycles aimed at the product (the daemon, the CLI,
+  # the contracts between them) rather than at the compiler. One
+  # $3.16 `--focus daemon-wiring` hunt produced three confirmed
+  # findings; ~3,400 compiler fuzz candidates over months produced
+  # none. The weight follows the evidence.
+  daemon_hunt_share: float = 0.5
 
 
 @dataclass
@@ -192,6 +208,7 @@ def run_cycle(cfg: SoakConfig) -> SoakReport:
   report.steps.append(_step_regress(cfg))
   report.steps.append(_step_selftest(cfg))
   report.steps.append(_step_bundle(cfg))
+  report.steps.append(_step_branch_coverage(cfg))
   for step in _steps_fuzz(cfg):
     report.steps.append(step)
   report.steps.append(_step_hunt(cfg))
@@ -380,12 +397,140 @@ def _step_bundle(cfg: SoakConfig) -> StepResult:
   return _timed("bundle", go)
 
 
+def _coverage_file(cfg: SoakConfig) -> Path:
+  """Where the last cycle's uncovered-branch count is kept."""
+  return cfg.state_dir / "branch_coverage.json"
+
+
+def _cycle_count_file(cfg: SoakConfig) -> Path:
+  """How many cycles have run, for the every-Nth schedules."""
+  return cfg.state_dir / "cycles.json"
+
+
+def _bump_cycle_count(cfg: SoakConfig) -> int:
+  """Increment and return the cycle counter."""
+  path = _cycle_count_file(cfg)
+  n = 0
+  if path.exists():
+    try:
+      n = int(json.loads(path.read_text()).get("n", 0))
+    except (ValueError, OSError):
+      n = 0
+  n += 1
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps({"n": n}))
+  return n
+
+
+def _step_branch_coverage(cfg: SoakConfig) -> StepResult:
+  """Report the coverage DELTA, not just another pass/fail.
+
+  Every other step in this cycle answers yes or no, so a weekend of
+  green cycles looks identical whether the corpus reached more of the
+  program on Sunday than on Friday. This step is the one number that
+  can move, and a cycle that moves it by zero is itself a signal: the
+  generators saturated, and more hours of the same will buy more of
+  the same.
+
+  Two guards make the number mean something. Cases that could not be
+  measured are counted and reported separately — a sweep that measured
+  400 of 1200 cases would otherwise look like a corpus that covers
+  less. And the parity arm (the same program also run uninstrumented,
+  same XDP action required) has to hold: without it the map is a
+  confident description of a program that may not be the one the
+  compiler emits.
+  """
+  def go() -> StepResult:
+    if cfg.coverage_every <= 0:
+      return StepResult(
+        name="coverage", status="skipped",
+        detail="disabled (coverage_every=0)",
+      )
+    cycle = _bump_cycle_count(cfg)
+    if cycle % cfg.coverage_every:
+      return StepResult(
+        name="coverage", status="skipped",
+        detail=f"cycle {cycle}, runs every {cfg.coverage_every}",
+      )
+    roots = _selftest_corpora(cfg)
+    if not roots:
+      return StepResult(
+        name="coverage", status="failed",
+        detail="no corpus found — nothing to measure coverage of",
+      )
+    import sys as _sys
+    src = str((cfg.fwl_repo / "fwl").resolve())
+    if src not in _sys.path:
+      _sys.path.insert(0, src)
+    from ..coverage import branches
+
+    tally = branches.measure_corpus(roots)
+    uncovered = len(tally.uncovered())
+    measured = tally.measured
+    total = len(tally.cases)
+    broken = [
+      c for c in tally.cases
+      if c.status in ("parity_broken", "instrument_failed")
+    ]
+    detail = (
+      f"{uncovered} branch outcome(s) never taken; "
+      f"{measured}/{total} cases measured; "
+      f"parity {tally.parity_checked}/{measured}"
+    )
+    previous = _read_coverage(cfg)
+    if previous is not None:
+      delta = uncovered - previous
+      detail += (
+        f"; delta {delta:+d} vs previous cycle"
+        if delta else "; delta 0 — no branch moved this cycle"
+      )
+    _write_coverage(cfg, uncovered)
+    if broken:
+      # Parity is the control arm. If it breaks, the coverage number
+      # describes a program the compiler did not emit, and reporting
+      # it as a measurement would be worse than reporting nothing.
+      names = ", ".join(c.path.name for c in broken[:4])
+      return StepResult(
+        name="coverage", status="failed",
+        detail=f"{detail} — INSTRUMENT UNSOUND on: {names}",
+      )
+    if tally.parity_checked != measured:
+      return StepResult(
+        name="coverage", status="failed",
+        detail=(
+          f"{detail} — {measured - tally.parity_checked} case(s) "
+          "measured without a control run"
+        ),
+      )
+    return StepResult(name="coverage", status="ok", detail=detail)
+  return _timed("coverage", go)
+
+
+def _read_coverage(cfg: SoakConfig) -> int | None:
+  """The previous cycle's uncovered-outcome count, if any."""
+  path = _coverage_file(cfg)
+  if not path.exists():
+    return None
+  try:
+    return int(json.loads(path.read_text())["uncovered"])
+  except (ValueError, KeyError, OSError):
+    return None
+
+
+def _write_coverage(cfg: SoakConfig, uncovered: int) -> None:
+  """Persist this cycle's uncovered-outcome count."""
+  path = _coverage_file(cfg)
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(json.dumps({"uncovered": uncovered}))
+
+
 def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   """Run each fuzz strategy with a fresh seed."""
   from ..strategies import (
     boundary_probing, checksum_verify, conntrack_lifecycle,
-    metamorphic, nat_lifecycle, oracle_divergence,
-    pipeline_equivalence, rate_limit_lifecycle, zone_dispatch,
+    metamorphic, nat_edges, nat_lifecycle, oracle_divergence,
+    pipeline_equivalence, rate_limit_exhaustion,
+    rate_limit_lifecycle, truncation, zone_dispatch,
   )
   from ..strategies.runner import run_strategy
 
@@ -447,6 +592,23 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   steps.append(_timed(
     "fuzz:zone_dispatch",
     lambda: run_gen("zone_dispatch", zone_dispatch.generate()),
+  ))
+  # The branch-coverage-directed three. They are in the corpus as
+  # frozen cases too; running them as strategies as well is what keeps
+  # them growing with the compiler rather than aging into a fixed set.
+  steps.append(_timed(
+    "fuzz:truncation",
+    lambda: run_gen("truncation", truncation.generate()),
+  ))
+  steps.append(_timed(
+    "fuzz:rate_limit_exhaustion",
+    lambda: run_gen(
+      "rate_limit_exhaustion", rate_limit_exhaustion.generate()
+    ),
+  ))
+  steps.append(_timed(
+    "fuzz:nat_edges",
+    lambda: run_gen("nat_edges", nat_edges.generate()),
   ))
 
   # Metamorphic relations need no oracle, so they get their own step:
@@ -513,6 +675,35 @@ def _write_spend(cfg: SoakConfig, usd: float) -> None:
   path.write_text(json.dumps({"usd": round(usd, 4)}))
 
 
+# Hunt foci, split by what they aim at. The compiler has been fuzzed
+# for months by ~3,400 deterministic candidates and hunted eight times;
+# the product around it — the daemon, the CLI, the contracts between
+# them — had never been hunted at all until one `--focus daemon-wiring`
+# run produced three confirmed findings for $3.16, including a
+# redirect-destination defect that BOTH software oracles here are
+# structurally blind to. The weighting is that measurement, not a
+# preference.
+_PRODUCT_FOCI = ("daemon-wiring",)
+_COMPILER_FOCI = (
+  None, "state-writes", "emitted-c-review", "nat-bypass",
+  "conntrack-poisoning", "checksum-corruption",
+)
+
+
+def _pick_focus(cfg: SoakConfig, rng=None) -> str | None:
+  """Choose this cycle's hunt focus.
+
+  Random rather than round-robin: a soak that is interrupted and
+  restarted resets any counter, and a fixed rotation would then keep
+  replaying its first entries. `daemon_hunt_share` is the probability
+  of a product-facing hunt.
+  """
+  rng = rng or random.SystemRandom()
+  if rng.random() < cfg.daemon_hunt_share:
+    return rng.choice(_PRODUCT_FOCI)
+  return rng.choice(_COMPILER_FOCI)
+
+
 def _step_hunt(cfg: SoakConfig) -> StepResult:
   """Run the agentic hunt, gated on the day's spend."""
   def go() -> StepResult:
@@ -526,6 +717,7 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
     import asyncio
     from ..agents.pod import hunt as _hunt
 
+    focus = _pick_focus(cfg)
     result = asyncio.run(_hunt(
       kb_root=cfg.kb,
       target=cfg.target,
@@ -533,16 +725,31 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
       max_turns=cfg.hunt_turns,
       model=cfg.model,
       solr_url=None,
-      focus=None,
+      focus=focus,
     ))
     _write_spend(cfg, spent + float(result.total_cost_usd))
-    return StepResult(
-      name="hunt", status="ok",
-      detail=(
-        f"turns={result.turns} cost=${result.total_cost_usd:.4f} "
-        f"prior_context={result.context_items}"
-      ),
+    detail = (
+      f"focus={focus or 'none'} turns={result.turns} "
+      f"cost=${result.total_cost_usd:.4f} "
+      f"prior_context={result.context_items}"
     )
+    # A record_theory CALL is not a recorded theory: `write_theory`
+    # compare-and-sets, so an invented base_hash gets a CONFLICT and
+    # persists nothing. Counting calls made a hunt that wrote nothing
+    # read exactly like one that wrote 18 documents.
+    calls = result.kb_calls.get("record_theory")
+    written = result.theory_docs_written
+    if calls:
+      detail += f" theories={written}/{calls} persisted"
+      if written != calls:
+        return StepResult(
+          name="hunt", status="failed",
+          detail=(
+            f"{detail} — {calls - written} record_theory call(s) "
+            "persisted nothing"
+          ),
+        )
+    return StepResult(name="hunt", status="ok", detail=detail)
   return _timed("hunt", go)
 
 

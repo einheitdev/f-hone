@@ -46,7 +46,9 @@ def _sequence(name, fw, steps, tags) -> Candidate:
     "sequence:\n",
   ]
   for label, builder, action in steps:
-    body.append(f"  - name: {label}\n")
+    # Quoted: an unquoted YAML scalar ends at the first ": ", so a
+    # descriptive label silently produced a file that would not load.
+    body.append(f'  - name: "{label}"\n')
     body.append(f"    builder: {builder}\n")
     body.append(f"    expected: {{ bpf_action: {action} }}\n")
   return Candidate(
@@ -269,10 +271,61 @@ def _explicit_drop_creates_nothing() -> Iterator[Candidate]:
       )
 
 
+# A flow admitted by `default allow` — no rule matches it at all — and
+# a later packet of the SAME 5-tuple whose only distinguishing feature
+# is a TCP flag, which is not part of the conntrack key. That is what
+# makes the second packet observe the entry created by the first
+# without changing the tuple that looks it up.
+_DEFAULT_ALLOW_FW = """\
+@xdp(eth0)
+allow if conntrack(pkt).state == established
+drop if pkt.proto == tcp and pkt.tcp.rst
+default allow
+"""
+
+
+def _default_allow_creates_entry() -> Iterator[Candidate]:
+  """`default allow` opens a conntrack entry, and a later packet sees it.
+
+  The THIRD gate on `_emit_ct_create`'s output, and the one no case
+  reached: 142 corpus cases exercise conntrack and every one of them is
+  admitted by an explicit `allow` rule, so a defect confined to the
+  default-action gate survived all of them (`hone selftest` mutation
+  `conntrack_default_allow_creates_nothing`).
+
+  The shape is forced by the conntrack key. Packet 2 has to look up the
+  same 5-tuple packet 1 created, so it cannot differ in address or
+  port; and packet 1 has to reach the default, so no rule may match it.
+  The only field left is a TCP flag — RST here — which the key ignores
+  and a rule can test. Under the defect packet 2 finds no entry, reads
+  INVALID (a TCP miss without SYN), falls to the `rst` rule and is
+  dropped.
+  """
+  for i, client in enumerate(_CLIENTS):
+    for j, server in enumerate(_SERVERS):
+      sport = _EPHEMERAL[(2 * i + j) % len(_EPHEMERAL)]
+      dport = _SERVICES[(i + 2 * j) % len(_SERVICES)]
+      out = (f'src_ip="{client}", dst_ip="{server}", '
+             f'src_port={sport}, dst_port={dport}')
+      yield _sequence(
+        f"ct default allow creates entry {client} {sport} {server} "
+        f"{dport}",
+        _DEFAULT_ALLOW_FW,
+        [
+          ("syn matches no rule and is admitted by `default allow`",
+           f"tcp({out}, syn=true)", "allow"),
+          ("rst on the same 5-tuple: established, so the first rule "
+           "allows it before the rst rule can drop it",
+           f"tcp({out}, rst=true)", "allow"),
+        ],
+        ["conntrack", "creation", "default-action"],
+      )
+
+
 FAMILIES = (
   _tcp_handshake, _udp_query_reply, _bare_ack_is_invalid,
   _dropped_packet_creates_nothing, _symmetric_tuple,
-  _explicit_drop_creates_nothing,
+  _explicit_drop_creates_nothing, _default_allow_creates_entry,
 )
 
 

@@ -25,9 +25,12 @@ from harness.strategies import (
   checksum_verify,
   conntrack_lifecycle,
   cross_family_nat,
+  nat_edges,
   nat_lifecycle,
   oracle_divergence,
+  rate_limit_exhaustion,
   rate_limit_lifecycle,
+  truncation,
   zone_dispatch,
 )
 
@@ -61,7 +64,26 @@ STRATEGIES = [
   pytest.param(nat_lifecycle, id="nat_lifecycle"),
   pytest.param(rate_limit_lifecycle, id="rate_limit_lifecycle"),
   pytest.param(zone_dispatch, id="zone_dispatch"),
+  pytest.param(truncation, id="truncation"),
+  pytest.param(rate_limit_exhaustion, id="rate_limit_exhaustion"),
+  pytest.param(nat_edges, id="nat_edges"),
 ]
+
+
+def _model_fields(doc, builder):
+  """Decoded fields the interpreter should see for this test_packet.
+
+  Honours `truncate_to`, which the model comparison below must do or
+  every truncation candidate is evaluated against a WHOLE frame and
+  reported as a wrong expectation. The .pkt loader does exactly this,
+  so a check that skipped it would be comparing the strategy against
+  something no oracle ever runs.
+  """
+  packet = fwl_pkt.build_packet(fwl_pkt.parse_builder(builder))
+  truncate_to = (doc.get("test_packet") or {}).get("truncate_to")
+  if truncate_to is None:
+    return packet.fields
+  return fwl_pkt._strip_truncated_fields(packet.fields, truncate_to)
 
 
 @pytest.mark.parametrize("module", STRATEGIES)
@@ -116,10 +138,9 @@ def test_expected_action_matches_the_model(module):
       continue
     try:
       program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
-      fields = fwl_pkt.build_packet(
-        fwl_pkt.parse_builder(builder)
-      ).fields
-      got = fwl_interp.evaluate(program, fields, {})
+      got = fwl_interp.evaluate(
+        program, _model_fields(doc, builder), {}
+      )
     except Exception:
       continue  # compile failures are covered by the test above
     want = ACTION_TO_XDP[cand.expected_action]
@@ -378,3 +399,222 @@ def test_zone_dispatch_covers_the_observable_negative():
     "no negative redirect cases — the generator would only be "
     "producing cases whose bpf oracle skips"
   )
+
+
+# ---------------------------------------------------------------
+# The three branch-coverage-directed generators (Round 8 backlog).
+# Each of these exists because `hone branch-coverage` named a branch
+# outcome no corpus case had ever taken, so the properties worth
+# pinning are about REACHING that outcome, not about the verdict.
+# ---------------------------------------------------------------
+
+
+def test_truncation_respects_the_measured_prog_test_run_floor():
+  """No case may be shorter than 14 bytes.
+
+  BPF_PROG_TEST_RUN refuses those with EINVAL, so such a case would
+  not fail — it would ERROR, which is worse: it looks like a broken
+  harness rather than an unreachable branch, and the branch it aims at
+  (`(void *)(eth + 1) <= data_end` false) is unreachable to this
+  oracle whatever the case does.
+  """
+  too_short = []
+  for cand in _candidates(truncation, limit=400):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    n = (doc.get("test_packet") or {}).get("truncate_to")
+    if n is not None and n < truncation.MIN_FRAME:
+      too_short.append((cand.name, n))
+  assert not too_short, (
+    f"cases below the BPF_PROG_TEST_RUN floor: {too_short[:5]}"
+  )
+
+
+def test_truncation_covers_every_named_band():
+  """Each guard the strategy claims to reach has at least one case."""
+  tags = [set(c.tags) for c in _candidates(truncation, limit=400)]
+  for needed in ("ipv4", "udp", "tcp", "ipv6", "vlan", "ihl",
+                 "options", "nat"):
+    assert any(needed in t for t in tags), (
+      f"no truncation case tagged {needed!r} — a band in the "
+      "docstring with no case behind it"
+    )
+
+
+def test_truncation_bands_include_their_boundary_length():
+  """The last length that still fails each guard must be present.
+
+  A strided sweep that dropped `hi - 1` would leave the boundary
+  itself untested, which is exactly where an off-by-one in a bounds
+  check lives.
+  """
+  lengths = set()
+  for cand in _candidates(truncation, limit=400):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    n = (doc.get("test_packet") or {}).get("truncate_to")
+    if n is not None:
+      lengths.add(n)
+  for boundary in (33, 41, 53, 17):
+    assert boundary in lengths, (
+      f"no case at {boundary} bytes — the last length that still "
+      "fails its guard"
+    )
+
+
+def test_rate_limit_exhaustion_fills_the_real_map_capacity():
+  """The seed size must match the emitter's `max_entries`.
+
+  Off by one in either direction and the case proves nothing: too few
+  keys and the insert succeeds, too many and the .pkt is describing a
+  map that cannot exist.
+  """
+  from fwl import emitter as fwl_emitter
+  assert "__uint(max_entries, 4096);" in fwl_emitter._emit_rl_maps(
+    fwl_analyzer.analyze(fwl_parser.parse(
+      "@xdp(eth0)\ndrop if pkt.proto == tcp\n"
+      "     limited by rate_limit(1, per=src_port)\ndefault allow\n"
+    ))
+  ), "emitter's rate-limit map capacity changed; update the strategy"
+  seen = set()
+  for cand in _candidates(rate_limit_exhaustion, limit=40):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    buckets = doc["state"]["rate_limit"][0]
+    seen.add(len(buckets))
+    probe = fwl_pkt.parse_builder(
+      doc["test_packet"]["builder"]
+    )["src_port"]
+    want = doc["expected"]["counter_changes"]["__rate_limit_overflow"]
+    resident = probe in buckets
+    # Overflow happens exactly when the map is FULL and the key is new.
+    expected_overflow = int(
+      len(buckets) >= rate_limit_exhaustion.RL_MAP_MAX_ENTRIES
+      and not resident
+    )
+    assert want == expected_overflow, (
+      f"{cand.name}: claims overflow={want} with "
+      f"{len(buckets)} keys resident and probe key "
+      f"{'present' if resident else 'absent'}"
+    )
+  assert seen == {
+    rate_limit_exhaustion.RL_MAP_MAX_ENTRIES,
+    rate_limit_exhaustion.RL_MAP_MAX_ENTRIES - 1,
+  }, f"seed sizes {seen} do not pin the capacity boundary"
+
+
+def test_rate_limit_exhaustion_has_a_non_overflow_control():
+  """Without a control arm, "the counter moved" says nothing.
+
+  A program that ticked __rate_limit_overflow on every packet would
+  satisfy every overflow case. The control cases are the ones that
+  make the assertion discriminating.
+  """
+  overflows = [
+    yaml.safe_load(c.pkt_yaml)["expected"]["counter_changes"][
+      "__rate_limit_overflow"]
+    for c in _candidates(rate_limit_exhaustion, limit=40)
+  ]
+  assert 0 in overflows and 1 in overflows, (
+    f"exhaustion sweep is one-sided: {set(overflows)}"
+  )
+
+
+def test_nat_edges_zero_checksum_cases_actually_build_one():
+  """A `zero-checksum` case whose builder omits the flag tests nothing.
+
+  The whole branch (`u->check != 0` false) exists for the RFC 768
+  datagram, and a normal UDP frame carries a computed checksum, so the
+  tag and the builder have to agree.
+  """
+  for cand in _candidates(nat_edges, limit=200):
+    if "zero-checksum" not in cand.tags:
+      continue
+    doc = yaml.safe_load(cand.pkt_yaml)
+    builder = doc["test_packet"]["builder"]
+    assert "udp_csum_zero=true" in builder, (
+      f"{cand.name} is tagged zero-checksum but builds a checksummed "
+      f"datagram: {builder}"
+    )
+    packet = fwl_pkt.build_packet(fwl_pkt.parse_builder(builder))
+    # UDP checksum sits 6 bytes into the L4 header at offset 34.
+    assert packet.raw[40:42] == b"\x00\x00", (
+      f"{cand.name}: builder did not emit a zero UDP checksum"
+    )
+
+
+def test_nat_edges_snat_to_self_asserts_an_unchanged_tuple():
+  """The early-out's observable is that NOTHING changed.
+
+  Asserting output_packet is also what engages the runner's checksum
+  revalidation, so a helper that ran the rewrite anyway would still
+  have to leave a wire-correct frame behind.
+  """
+  cases = [c for c in _candidates(nat_edges, limit=200)
+           if "early-out" in c.tags]
+  assert cases, "no snat-to-self cases"
+  for cand in cases:
+    doc = yaml.safe_load(cand.pkt_yaml)
+    fields = fwl_pkt.parse_builder(doc["test_packet"]["builder"])
+    out = doc["expected"]["output_packet"]
+    assert out["src_ip"] == fields["src_ip"], (
+      f"{cand.name}: expects a source rewrite, so it is not the "
+      "translate-to-self case at all"
+    )
+
+
+def test_conntrack_default_allow_family_uses_the_default_action():
+  """The point of the family is that NO rule matches the first packet.
+
+  If a rule matched it, the entry would be created by the rule gate
+  and the case would be a duplicate of the ones that already pass —
+  which is how the defect survived 142 conntrack cases.
+  """
+  cases = [c for c in _candidates(conntrack_lifecycle, limit=400)
+           if "default-action" in c.tags]
+  assert cases, "no default-allow conntrack cases"
+  for cand in cases:
+    doc = yaml.safe_load(cand.pkt_yaml)
+    assert "default allow" in cand.fw_source
+    first, second = doc["sequence"][0], doc["sequence"][1]
+    program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+    fields = fwl_pkt.build_packet(
+      fwl_pkt.parse_builder(first["builder"])
+    ).fields
+    # No rule may match the first packet: with the default removed the
+    # program would fall through to the implicit PASS, which creates
+    # nothing — so the entry can only come from the default action.
+    for rule in program.rules:
+      assert not fwl_interp._eval(
+        rule.condition, fields, fwl_interp._Ctx(geoip_data={}), {}
+      ), f"{cand.name}: a rule matches packet 1, defeating the case"
+    # The two packets must share a conntrack key, or packet 2 looks up
+    # something packet 1 never created.
+    a = fwl_pkt.parse_builder(first["builder"])
+    b = fwl_pkt.parse_builder(second["builder"])
+    for key in ("src_ip", "dst_ip", "src_port", "dst_port"):
+      assert a.get(key) == b.get(key), (
+        f"{cand.name}: packets differ in {key}, so they are different "
+        "connections"
+      )
+
+
+def test_rate_limit_side_effect_family_asserts_counters():
+  """A side-effect bucket is invisible to a verdict.
+
+  Every step must carry `counter_changes`; a step that only asserts an
+  action is asserting the one thing this defect does not change.
+  """
+  cases = [c for c in _candidates(rate_limit_lifecycle, limit=400)
+           if "side-effect" in c.tags]
+  assert cases, "no rate-limit side-effect cases"
+  for cand in cases:
+    doc = yaml.safe_load(cand.pkt_yaml)
+    deltas = [
+      step["expected"]["counter_changes"]["rl_hits"]
+      for step in doc["sequence"]
+    ]
+    assert all(
+      "counter_changes" in step["expected"] for step in doc["sequence"]
+    ), f"{cand.name}: a step asserts only its action"
+    assert 0 in deltas and 1 in deltas, (
+      f"{cand.name}: deltas {deltas} never cross the threshold, so a "
+      "frozen bucket would satisfy them"
+    )

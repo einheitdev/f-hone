@@ -36,9 +36,10 @@ from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
 from .soak.report import build_digest, mail_digest
 from .strategies import (
-  boundary_probing, conntrack_lifecycle, metamorphic, nat_lifecycle,
-  oracle_divergence, checksum_verify, cross_family_nat,
-  pipeline_equivalence, rate_limit_lifecycle, zone_dispatch,
+  boundary_probing, conntrack_lifecycle, metamorphic, nat_edges,
+  nat_lifecycle, oracle_divergence, checksum_verify, cross_family_nat,
+  pipeline_equivalence, rate_limit_exhaustion, rate_limit_lifecycle,
+  truncation, zone_dispatch,
 )
 from .strategies.runner import run_strategy
 
@@ -68,6 +69,13 @@ _STRATEGIES = {
   # byte-identical results. Executed via a dedicated in-process path
   # (see the fuzz command) rather than the standard oracle runner.
   "pipeline_equivalence": pipeline_equivalence.generate,
+  # Branch-coverage-directed (Round 8). Each of these three exists
+  # because `hone branch-coverage` named an outcome 1127 corpus cases
+  # had never taken — they are the first generators in this harness
+  # written against a measurement instead of a hunch.
+  "truncation": truncation.generate,
+  "rate_limit_exhaustion": rate_limit_exhaustion.generate,
+  "nat_edges": nat_edges.generate,
 }
 
 
@@ -867,9 +875,21 @@ def kb_theories(kb: Path, status: str | None) -> None:
   default=Path(".state/soak"), show_default=True,
   help="Where per-day spend tallies live.",
 )
+@click.option(
+  "--coverage-every", default=1, show_default=True,
+  help="Run the branch-coverage sweep every Nth cycle (0 = never). "
+       "It is the only step whose result is a number that can move, "
+       "so a run without it reports pass/fail and no progress.",
+)
+@click.option(
+  "--daemon-hunt-share", default=0.5, show_default=True,
+  help="Probability that a cycle's hunt is aimed at the product "
+       "(--focus daemon-wiring) rather than at the compiler.",
+)
 def soak(
   kb: Path, fwl_repo: Path, target: Path | None, fwl_bin: str | None,
   model: str, hunt_turns: int, budget_usd: float, state_dir: Path,
+  coverage_every: int, daemon_hunt_share: float,
 ) -> None:
   """One soak cycle: preflight, regress, selftest, fuzz, hunt, tune.
 
@@ -887,7 +907,8 @@ def soak(
   cfg = SoakConfig(
     kb=kb, fwl_repo=fwl_repo, fwl_bin=bin_path, target=target,
     model=model, daily_budget_usd=budget_usd, hunt_turns=hunt_turns,
-    state_dir=state_dir,
+    state_dir=state_dir, coverage_every=coverage_every,
+    daemon_hunt_share=daemon_hunt_share,
   )
   _console.print(
     f"[bold]hone soak[/bold]  kb={kb}  fwl={fwl_repo}  uid={os.geteuid()}"
@@ -1534,8 +1555,16 @@ def write_coverage(corpus: tuple[Path, ...], fwl_src: Path | None) -> None:
        "sweep instead of clustering at its start.",
 )
 @click.option("--prefix", default="", help="Filename prefix.")
+@click.option(
+  "--family", default=None,
+  help="Mint ONE family of the strategy (its function name without "
+       "the leading underscore) instead of the round-robin over all "
+       "of them. Use it to add a new family to an existing corpus "
+       "directory without re-minting what is already there.",
+)
 def corpus_mint(
-  strategy: str, out: Path, count: int, stride: int, prefix: str
+  strategy: str, out: Path, count: int, stride: int, prefix: str,
+  family: str | None,
 ) -> None:
   """Freeze fuzz-strategy candidates into a permanent corpus.
 
@@ -1544,27 +1573,84 @@ def corpus_mint(
   turns a slice of one into .pkt files that live in a corpus forever,
   which is how a fuzzed surface becomes a covered one.
 
-  The minted cases are NOT verified here — run `fwl test` on the
-  output directory before committing it, and drop anything that
-  fails: a corpus case asserting the wrong thing is worse than none.
+  The minted cases are checked for LOADABILITY here and nothing more —
+  run `fwl test` on the output directory before committing it, and
+  drop anything that fails: a corpus case asserting the wrong thing is
+  worse than none.
   """
-  gen = _STRATEGIES[strategy]
+  gen = _resolve_generator(strategy, family)
   out.mkdir(parents=True, exist_ok=True)
   written = 0
+  paths: list[Path] = []
   for i, cand in enumerate(gen()):
     if i % max(stride, 1):
       continue
     if written >= count:
       break
-    (out / f"{prefix}{cand.name}.pkt").write_text(
-      cand.pkt_yaml, encoding="utf-8"
-    )
+    path = out / f"{prefix}{cand.name}.pkt"
+    path.write_text(cand.pkt_yaml, encoding="utf-8")
+    paths.append(path)
     written += 1
+  unloadable = _unloadable_cases(paths)
   _console.print(
-    f"minted [bold]{written}[/bold] case(s) from {strategy} into {out}\n"
+    f"minted [bold]{written}[/bold] case(s) from {strategy} into {out}"
+  )
+  if unloadable:
+    # A generator that emits a file the loader rejects has produced
+    # nothing at all, and `fwl test` on the directory ABORTS on the
+    # first one rather than reporting it as a failed case — so without
+    # this check a broken generator looks like a mint that worked.
+    _console.print(
+      f"[bold red]{len(unloadable)} minted case(s) do not load[/bold red]"
+      " — the generator is broken, not the corpus:"
+    )
+    for path, why in unloadable[:10]:
+      _console.print(f"  {path.name}: {why}")
+    raise SystemExit(1)
+  _console.print(
     "[yellow]verify before committing[/yellow]: fwl test "
     f"{out}"
   )
+
+
+def _resolve_generator(strategy: str, family: str | None):
+  """The zero-arg candidate generator for a strategy, or one family.
+
+  Raises rather than falling back to the whole strategy when the name
+  does not match: silently minting 400 cases where 20 were asked for
+  is the kind of surprise that ends up committed.
+  """
+  if family is None:
+    return _STRATEGIES[strategy]
+  module = sys.modules[_STRATEGIES[strategy].__module__]
+  families = getattr(module, "FAMILIES", ())
+  by_name = {fn.__name__.lstrip("_"): fn for fn in families}
+  if family not in by_name:
+    raise SystemExit(
+      f"strategy {strategy!r} has no family {family!r}; "
+      f"available: {', '.join(sorted(by_name)) or '(none declared)'}"
+    )
+  return by_name[family]
+
+
+def _unloadable_cases(paths) -> list:
+  """Which of `paths` the .pkt loader refuses, and why.
+
+  Loading is not verification — that is what `fwl test` is for — but
+  it is the one check that costs nothing and catches the whole class
+  of generator bugs that produce syntactically dead files.
+  """
+  try:
+    from fwl import pkt as fwl_pkt
+  except ImportError:
+    return []
+  bad = []
+  for path in paths:
+    try:
+      fwl_pkt.load(path)
+    except Exception as exc:  # noqa: BLE001 — report every refusal
+      bad.append((path, f"{type(exc).__name__}: {exc}"))
+  return bad
 
 
 @main.command("bundle-check")

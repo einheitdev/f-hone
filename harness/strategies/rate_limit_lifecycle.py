@@ -48,7 +48,7 @@ def _sequence(name, fw, steps, tags) -> Candidate:
     "sequence:\n",
   ]
   for label, builder, action in steps:
-    body.append(f"  - name: {label}\n")
+    body.append(f'  - name: "{label}"\n')
     body.append(f"    builder: {builder}\n")
     body.append(f"    expected: {{ bpf_action: {action} }}\n")
   return Candidate(
@@ -146,7 +146,81 @@ def _per_dst() -> Iterator[Candidate]:
     )
 
 
-FAMILIES = (_climb, _per_key_independence, _per_dst)
+def _side_effect_steps(name, fw, builder, counter, steps, tags):
+  """A sequence whose steps assert `counter_changes`, not just actions.
+
+  Separate from `_sequence` because the side-effect emitter's bucket is
+  invisible to a verdict: the rule keeps going either way, and only the
+  counter moves. That assertion was accepted by the .pkt schema and
+  read by NEITHER sequence oracle until this round, so a case of this
+  shape used to verify the action and silently nothing else.
+  """
+  body = [
+    f'name: "{name}"\n',
+    "source_fw: |\n",
+    *(f"  {ln}\n" for ln in fw.splitlines()),
+    "sequence:\n",
+  ]
+  for label, action, delta in steps:
+    body.append(f'  - name: "{label}"\n')
+    body.append(f"    builder: {builder}\n")
+    body.append(f"    expected:\n      bpf_action: {action}\n")
+    body.append("      counter_changes:\n")
+    body.append(f"        {counter}: {delta}\n")
+  return Candidate(
+    name=slug(name), fw_source=fw, pkt_yaml="".join(body),
+    expected_action=None, rationale=name, tags=tags,
+  )
+
+
+def _side_effect_climb() -> Iterator[Candidate]:
+  """A `count` GATED by a rate limit: the bucket climbs or it does not.
+
+  `_emit_rate_limit_side_effect` and `_emit_rate_limit_gate` share
+  their opening lines verbatim but are different emitters, and the
+  corpus reaches them through different policies: a rate-limited
+  `drop` returns, a rate-limited `count` keeps going. 260 corpus cases
+  use rate_limit and none observed the side-effect emitter's bucket
+  (`hone selftest` mutation `rate_limit_side_effect_bucket_frozen`).
+
+  With `rate_limit(T)` the effect fires from the (T+1)-th matching
+  packet on, because the gate compares the count BEFORE this packet.
+  A frozen bucket leaves every count at zero forever — same verdict on
+  every packet, so the counter is the only thing that can say so.
+  """
+  counter = "rl_hits"
+  for i, src in enumerate(_SOURCES):
+    for threshold in _THRESHOLDS:
+      dst = _DESTS[i % len(_DESTS)]
+      port = _PORTS[(i + threshold + 1) % len(_PORTS)]
+      fw = (
+        f"@xdp(eth0)\ncount {counter} if pkt.proto == tcp "
+        f"limited by rate_limit({threshold}, per=src_ip)\n"
+        "default allow\n"
+      )
+      builder = (f'tcp(src_ip="{src}", dst_ip="{dst}", '
+                 f"dst_port={port}, syn=true)")
+      steps = [
+        (f"packet {n + 1} — bucket at {n}, under the limit, no count",
+         "allow", 0)
+        for n in range(threshold)
+      ]
+      steps.append((
+        f"packet {threshold + 1} — bucket at {threshold}, the gated "
+        "count fires", "allow", 1,
+      ))
+      steps.append((
+        f"packet {threshold + 2} — still over, it fires again",
+        "allow", 1,
+      ))
+      yield _side_effect_steps(
+        f"rl side effect count {src} threshold {threshold} port {port}",
+        fw, builder, counter, steps,
+        ["rate-limit", "lifecycle", "write", "side-effect"],
+      )
+
+
+FAMILIES = (_climb, _per_key_independence, _per_dst, _side_effect_climb)
 
 
 def generate(target=None) -> Iterable[Candidate]:

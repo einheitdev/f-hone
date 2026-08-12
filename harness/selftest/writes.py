@@ -37,6 +37,32 @@ matters because they fail differently:
   UNOBSERVED  something reads it, but no case spans the two: plant a
               mutation here and expect it to survive
   DEAD        nothing reads it back; do not write a mutation for it
+
+What COVERED does NOT mean, measured
+------------------------------------
+**COVERED is about the SITE, not about every path to it, and not
+about whether the code ever ran.** Two independent demonstrations,
+both from Round 8, and both cost a survivor:
+
+1. `rate_limit_bucket` reported COVERED with observes=1 while `hone
+   branch-coverage` showed that `upd_rc == -E2BIG` and the
+   `__rate_limit_overflow` increment inside it had **never executed
+   in any of the 249 corpus programs that contain them**. The two
+   instruments disagreed and branch coverage was right: a case that
+   reaches the write's enclosing code satisfies this sweep whether or
+   not the specific arm under it ever ran. This sweep sees sites;
+   only branch coverage sees execution.
+
+2. A write reached through several guards needs a case per GUARD.
+   `_emit_ct_create`'s output is planted at four of them and only one
+   had a mutation; COVERED only ever claimed that SOME path reaches
+   the site. The `GATES` declarations below exist for exactly that,
+   and a test pins them.
+
+So: read a COVERED verdict as "this write is not structurally
+unobservable". It is a floor, not a certificate. When a mutation
+survives against a COVERED site, suspect the gate first and the
+execution second — do not conclude the sweep is wrong.
 """
 from __future__ import annotations
 
