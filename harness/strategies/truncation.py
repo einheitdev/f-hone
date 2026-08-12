@@ -177,6 +177,14 @@ def _allow_on_proto_fw(proto: str) -> str:
   policy does NOT drop it. The interpreter modelled that only after
   this sweep was written; a case of this shape fails loudly if the
   early-out is ever removed or the mirror drifts.
+
+  **These cases encode a semantic that is under an open finding.**
+  `finding/2026-06-28-arp-early-out-overrides-default-drop-v6` is the
+  same behaviour reached by a different route, and
+  `v01_shaped_vs_v6_packet.pkt` is declared KNOWN_RED to keep it
+  reported on every run. What is asserted here is what the compiler
+  DOES, which is what an oracle must agree on; whether it is what the
+  compiler SHOULD do is that finding's question, not this sweep's.
   """
   return (
     f"@xdp(eth0)\nallow if pkt.proto == {proto}\ndefault drop\n"
