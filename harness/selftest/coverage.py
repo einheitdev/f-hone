@@ -151,6 +151,13 @@ FEATURES: dict[str, tuple[str, Probe]] = {
       or any(b in _builders(doc) for b in ("icmp(", "icmp6("))
     ),
   ),
+  "multidef": (
+    "declares a Tier-2 `def`/`chain` body, so actions are emitted "
+    "through _emit_tier2_stmt rather than through _emit_rule",
+    lambda doc, raw: any(
+      kw in _source(doc) for kw in ("def ", "chain ")
+    ),
+  ),
   "multi_packet": (
     "runs more than one packet through one loaded program",
     lambda doc, raw: isinstance(doc.get("sequence"), list)

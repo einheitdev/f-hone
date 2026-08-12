@@ -326,6 +326,110 @@ CATALOGUE: tuple[Mutation, ...] = (
     oracle="bpf",
     requires="zone_compare",
   ),
+  # --- round four: a case per GATE, not a case per site --------------
+  # 21/21 over both roots means the catalogue stopped measuring again,
+  # and `hone write-coverage` reports every site COVERED or DEAD — so
+  # writes are no longer the productive lens. The one that is: a write
+  # reached through SEVERAL guards needs a case per guard, and COVERED
+  # only ever claimed that SOME path reaches it. `conntrack_entry`
+  # already proved this once — its per-rule gate was defective while
+  # every case dropped through the default-action gate, and the sweep
+  # said COVERED throughout.
+  #
+  # `_emit_ct_create`'s output is planted at FOUR guards:
+  #   1. per-rule allow                    (conntrack_entry_created_on_drop)
+  #   2. the default action                (below)
+  #   3. a Tier-2 helper's `allow`         (below)
+  #   4. a rate-limit gate's return        (still unmutated)
+  # Two and three have never had a mutation. Neither is exotic: both
+  # are the ordinary way a policy accepts a packet.
+  Mutation(
+    id="conntrack_default_allow_creates_nothing",
+    description="`default allow` accepts the packet but opens no "
+                "conntrack entry — a flow admitted by the default is "
+                "never tracked, so its reply is NEW",
+    target="emitter.py",
+    find='create = ct_create if zp.default.action == ast.Action.ALLOW'
+         ' else ""',
+    replace='create = ""',
+    oracle="bpf",
+    requires="conntrack",
+  ),
+  Mutation(
+    id="conntrack_tier2_allow_creates_nothing",
+    description="an `allow` inside a Tier-2 def/chain body opens no "
+                "conntrack entry — the same packet tracked or not "
+                "depending on which tier expressed the rule",
+    target="emitter.py",
+    find='return f"{indent}{ctx.ct_create}return XDP_PASS;\\n"',
+    replace='return f"{indent}return XDP_PASS;\\n"',
+    oracle="bpf",
+    requires="multidef",
+  ),
+  # rate_limit is emitted by TWO functions that share their opening
+  # lines verbatim: `_emit_rate_limit_gate` (the rule RETURNS when the
+  # rate is exceeded) and `_emit_rate_limit_side_effect` (a count/log
+  # fires instead, and the rule keeps going).
+  # `rate_limit_bucket_never_increments` anchors the first. This is its
+  # sibling, and the corpus reaches the two through different policies.
+  Mutation(
+    id="rate_limit_side_effect_bucket_frozen",
+    description="a rate-limited SIDE EFFECT (count/log) writes its "
+                "bucket back unchanged — the gated effect never fires "
+                "however much traffic arrives",
+    target="emitter.py",
+    find=(
+      "    struct fwl_rl_state new_st = "
+      "{{ .ts = cur_ts, .count = cur + 1 }};\n"
+      "    int upd_rc = bpf_map_update_elem(\n"
+      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "    if (cur >= {mod.threshold}) {{\n"
+      "      {side_effect}"
+    ),
+    replace=(
+      "    struct fwl_rl_state new_st = "
+      "{{ .ts = cur_ts, .count = cur }};\n"
+      "    int upd_rc = bpf_map_update_elem(\n"
+      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "    if (cur >= {mod.threshold}) {{\n"
+      "      {side_effect}"
+    ),
+    oracle="bpf",
+    requires="rate_limit",
+  ),
+  # geoip and the IPv6 field reads are each emitted twice — once per
+  # address family, once per direction. The catalogue holds the v4
+  # membership test and the SOURCE address; these are the other halves.
+  Mutation(
+    id="geoip_v6_membership_inverted",
+    description="the IPv6 geoip lookup returns true when the prefix is "
+                "ABSENT — every v6 country match is inverted while the "
+                "v4 one stays correct",
+    target="emitter.py",
+    find=(
+      "  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;"
+      "\n  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, "
+      "&key) != 0;"
+    ),
+    replace=(
+      "  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;"
+      "\n  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, "
+      "&key) == 0;"
+    ),
+    oracle="bpf",
+    requires="geoip",
+  ),
+  Mutation(
+    id="ipv6_dst_low_word_aliased",
+    description="dst_ip6 low half reads word 2 twice — two distinct "
+                "IPv6 destinations compare equal (the src_ip6 sibling "
+                "of ipv6_low_word_aliased)",
+    target="emitter.py",
+    find='"bpf_ntohl(ip6->daddr.s6_addr32[3]);"',
+    replace='"bpf_ntohl(ip6->daddr.s6_addr32[2]);"',
+    oracle="bpf",
+    requires="ipv6",
+  ),
   Mutation(
     id="interpreter_dnat_keeps_port",
     description="the interpreter's DNAT rewrites the address but not "

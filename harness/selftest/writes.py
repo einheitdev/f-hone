@@ -91,11 +91,23 @@ WRITE_SITES: tuple[WriteSite, ...] = (
                  "later packet",
     uses=("conntrack",),
     observes=("conntrack", "multi_packet"),
-    mutations=("conntrack_entry_created_on_drop",),
+    mutations=(
+      "conntrack_entry_created_on_drop",
+      "conntrack_default_allow_creates_nothing",
+      "conntrack_tier2_allow_creates_nothing",
+    ),
+    # FOUR guards, not two. A mutation now exists for the first three;
+    # the fourth (the rate-limit gate's own allow return) does not.
+    # Planting one per gate found a survivor at the second: 142 cases
+    # exercise conntrack and none of them notices that an explicit
+    # `default allow` opens no entry, while this row read COVERED
+    # throughout — for the second time.
     gates=(
       'create = ct_create if rule.action == ast.Action.ALLOW else ""',
       'create = ct_create if zp.default.action == ast.Action.ALLOW'
       ' else ""',
+      'return f"{indent}{ctx.ct_create}return XDP_PASS;\\n"',
+      "      {ct_create}return {ret};",
     ),
   ),
   WriteSite(
@@ -133,6 +145,20 @@ WRITE_SITES: tuple[WriteSite, ...] = (
     read_back_by="the same gate's lookup on a later packet",
     uses=("rate_limit",),
     observes=("rate_limit", "multi_packet"),
+    mutations=(
+      "rate_limit_bucket_never_increments",
+      "rate_limit_side_effect_bucket_frozen",
+    ),
+    # Two emitters write this bucket and they share their opening
+    # lines verbatim, which is why one mutation covered both for a
+    # while by accident and neither by design. The returning gate is
+    # observed by 19_rate_limit_lifecycle; the side-effect gate is
+    # observed by nothing — 260 cases use rate_limit and none catches
+    # a frozen bucket on that path.
+    gates=(
+      "      {ct_create}return {ret};",
+      "      {side_effect}",
+    ),
   ),
   WriteSite(
     name="packet_rewrite",

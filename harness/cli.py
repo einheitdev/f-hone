@@ -1841,5 +1841,198 @@ def _render_bundle_results(results) -> None:
     )
 
 
+@main.command("branch-coverage")
+@click.option(
+  "--corpus", type=click.Path(exists=True, path_type=Path),
+  required=True, multiple=True,
+  help="Corpus directory to drive through the instrumented programs. "
+       "Repeatable — pass every root, or the ones you leave out "
+       "report their gaps as this one's.",
+)
+@click.option(
+  "--fwl-src", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f/fwl"), show_default=True,
+  help="Directory CONTAINING the fwl/ package.",
+)
+@click.option("--limit", default=0, help="Stop after N cases (0=all).")
+@click.option(
+  "--no-parity", is_flag=True,
+  help="Skip the uninstrumented control run. Halves the compile cost "
+       "and removes the only evidence that the instrument did not "
+       "change the program it measures.",
+)
+@click.option(
+  "--show", default=40, show_default=True,
+  help="How many uncovered branches to print (0 = all).",
+)
+def branch_coverage(
+  corpus: tuple[Path, ...], fwl_src: Path, limit: int, no_parity: bool,
+  show: int,
+) -> None:
+  """Which branches of the EMITTED program has the corpus never taken?
+
+  Generation in hone is blind: ~3,400 fuzz candidates have produced
+  zero compiler bugs and nothing says which part of the program a
+  candidate reached, so more hours buys more of the same. This is the
+  feedback. It takes the C the emitter produced, inserts a counter per
+  branch outcome in a hone-side post-processor, compiles that variant,
+  runs the corpus through BPF_PROG_RUN and reads the counters back.
+
+  `emitter.py` is not touched. The instrument consumes emitter output
+  the way `bundle-check`'s control arm does; fix the instrument, never
+  the thing measured.
+
+  Needs root: BPF_PROG_RUN is unavailable to an unprivileged user on
+  these hosts, and an unprivileged run measures nothing.
+
+  Each corpus case compiles its own program, so slot k of one program
+  has nothing to do with slot k of another. Branches are therefore
+  merged across programs by their condition with the literals
+  normalised out — `dst_port == 80` and `dst_port == 443` are one
+  construct. That under-reports: a branch listed as uncovered is
+  uncovered for EVERY instance of it in the whole corpus.
+  """
+  import sys as _sys
+  _sys.path.insert(0, str(fwl_src.resolve()))
+  from .coverage import branches
+
+  if os.geteuid() != 0:
+    _console.print(
+      "[red bold]>> not root[/red bold] — BPF_PROG_RUN needs "
+      "privilege here, so every case will report load_failed and the "
+      "coverage map will be empty. That is not 'nothing is covered'; "
+      "it is 'nothing was measured'. Run as root."
+    )
+
+  roots = list(corpus)
+  _console.print(
+    f"[bold]branch-coverage[/bold]  corpus="
+    f"{', '.join(str(r) for r in roots)}"
+  )
+  total = [0]
+
+  def _progress(outcome) -> None:
+    total[0] += 1
+    if total[0] % 100 == 0:
+      _console.print(f"[dim]  {total[0]} cases...[/dim]")
+    if outcome.status in ("parity_broken", "instrument_failed"):
+      _console.print(
+        f"[red bold]{outcome.status}[/red bold] {outcome.path.name}: "
+        f"{outcome.detail}", markup=False,
+      )
+
+  tally = branches.measure_corpus(
+    roots, limit=limit, verify_parity=not no_parity,
+    progress=_progress,
+  )
+  _report_branch_coverage(tally, show)
+  # A sweep that measured nothing must not exit 0: an empty coverage
+  # map and a fully covered one print similarly small.
+  sys.exit(0 if tally.measured else 2)
+
+
+def _report_branch_coverage(tally, show: int) -> None:
+  """Print the sweep: what ran, what did not, and what never fired."""
+  counts = tally.counts()
+  cases = len(tally.cases)
+  _console.print(
+    f"\n[bold]{tally.measured}/{cases}[/bold] case(s) measured "
+    "— instrumented, loaded and run"
+  )
+  for status in branches_statuses():
+    if status == "measured":
+      continue
+    n = counts.get(status, 0)
+    if not n:
+      continue
+    colour = "yellow" if status == "expects_compile_failure" else "red"
+    _console.print(f"  [{colour}]{n:>5}[/{colour}]  {status}")
+    # Name the cases, not just the count. "43 did not run" with no
+    # example is the shape of a skip nobody ever investigates.
+    examples = [c for c in tally.cases if c.status == status][:3]
+    for case in examples:
+      detail = f" — {case.detail}" if case.detail else ""
+      _console.print(
+        f"         {case.path.name}{detail[:160]}", markup=False
+      )
+  if not tally.measured:
+    _console.print(
+      "\n[red bold]nothing was measured[/red bold] — every case "
+      "failed before its counters could be read. An empty coverage "
+      "map is not a coverage result."
+    )
+    return
+
+  # The control arm. Without it the map is a confident description of
+  # a program that may not be the one the compiler emits.
+  if tally.parity_checked == tally.measured and tally.measured:
+    _console.print(
+      f"[green]parity: all {tally.parity_checked} measured case(s) "
+      "also ran UNINSTRUMENTED and returned the same XDP action[/green]"
+      " — the instrument did not change the program it measures."
+    )
+  else:
+    _console.print(
+      f"[red bold]parity: only {tally.parity_checked} of "
+      f"{tally.measured} measured case(s) were compared against an "
+      "uninstrumented run[/red bold] — the rest are unverified."
+    )
+
+  hit = tally.site_outcomes_hit
+  outcomes = tally.site_outcomes
+  pct = 100.0 * hit / outcomes if outcomes else 0.0
+  _console.print(
+    f"\nper-program branch outcomes: [bold]{hit}/{outcomes}[/bold] "
+    f"({pct:.1f}%) taken at least once, summed over every measured "
+    "program. Most corpus cases run ONE packet through their own "
+    "program, so this number is low by construction; the merged view "
+    "below is the one that says something about the corpus."
+  )
+
+  rows = tally.uncovered()
+  merged = len(tally.hits)
+  covered = merged * 2 - len(rows)
+  _console.print(
+    f"\n[bold]merged branch constructs[/bold]: {merged}, i.e. "
+    f"{merged * 2} outcomes. {covered} taken by some case, "
+    f"[red bold]{len(rows)} never taken by any of "
+    f"{tally.measured}[/red bold]."
+  )
+  # A branch that appears in ONE program is usually a rule condition
+  # of that program's own policy, and a corpus case that sends one
+  # packet leaves the other arm untaken by construction. The rows
+  # worth acting on are the constructs many programs share: those are
+  # emitter infrastructure, and an arm no program ever took there is a
+  # gap in the corpus rather than an artifact of one packet.
+  shared = [r for r in rows if r[3] >= 10]
+  _console.print(
+    f"  of which [bold]{len(shared)}[/bold] are in 10+ programs — "
+    "emitter infrastructure, and the actionable part of this list. "
+    "The rest are single-policy rule conditions, where one packet per "
+    "program leaves the other arm untaken by construction."
+  )
+  shown = rows if show <= 0 else rows[:show]
+  for key, outcome, example, programs in shown:
+    _console.print(
+      f"  [red]{outcome:<5}[/red] never  ({programs:>4} programs)  "
+      f"{key}", markup=False,
+    )
+  if len(shown) < len(rows):
+    _console.print(f"  [dim]... {len(rows) - len(shown)} more[/dim]")
+  _console.print(
+    "\n[dim]Resolution limit, stated rather than assumed: `if` "
+    "statements only. Ternaries and the short-circuit operands of a "
+    "single `&&`/`||` condition are NOT instrumented, so a rule whose "
+    "condition is a conjunction counts as one branch, not one per "
+    "conjunct.[/dim]"
+  )
+
+
+def branches_statuses() -> tuple[str, ...]:
+  """Status names in report order (imported lazily by the command)."""
+  from .coverage import branches
+  return branches.STATUSES
+
+
 if __name__ == "__main__":
   main()
