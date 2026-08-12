@@ -78,3 +78,43 @@ def test_unknown_focus_fails_loudly():
 def test_oracle_status_is_always_stated():
   prompt = pod.build_system_prompt(None, [])
   assert "ORACLE STATUS" in prompt
+
+
+# --- what a hunt actually persisted ----------------------------------
+# `record_theory` returns a refusal to the agent on a conflict, an
+# unknown id or a bad status, and the hunt summary counted those calls
+# exactly like successful ones. The first daemon-wiring hunt made 18
+# calls and left 3 documents; the summary said 18.
+
+def test_fingerprints_notice_a_new_theory(tmp_path):
+  theories = tmp_path / "theories"
+  theories.mkdir()
+  before = pod._theory_fingerprints(tmp_path)
+  (theories / "t.md").write_text("x", encoding="utf-8")
+  after = pod._theory_fingerprints(tmp_path)
+  assert before == {}
+  assert set(after) == {"t.md"}
+
+
+def test_fingerprints_notice_a_changed_theory(tmp_path):
+  theories = tmp_path / "theories"
+  theories.mkdir()
+  doc = theories / "t.md"
+  doc.write_text("x", encoding="utf-8")
+  before = pod._theory_fingerprints(tmp_path)
+  doc.write_text("xy", encoding="utf-8")
+  after = pod._theory_fingerprints(tmp_path)
+  assert before["t.md"] != after["t.md"]
+
+
+def test_fingerprints_ignore_lock_files(tmp_path):
+  # A refused write leaves its .lock behind and no document. Counting
+  # locks would make a failed write look like a successful one.
+  theories = tmp_path / "theories"
+  theories.mkdir()
+  (theories / "t.md.lock").write_text("", encoding="utf-8")
+  assert pod._theory_fingerprints(tmp_path) == {}
+
+
+def test_fingerprints_survive_a_missing_theories_dir(tmp_path):
+  assert pod._theory_fingerprints(tmp_path) == {}

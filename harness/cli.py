@@ -354,7 +354,24 @@ def hunt(
       "  kb tools: "
       + ", ".join(f"{name}={n}" for name, n in sorted(kb.items()))
     )
-  if not kb.get("record_theory"):
+  # A record_theory CALL is not a recorded theory. A call that is
+  # refused — a compare-and-set conflict, an id that does not exist,
+  # a bad status — is answered to the agent and counted here like any
+  # other. The first daemon-wiring hunt made 18 calls and left 3
+  # documents on disk, and this line said 18. Count the artifacts.
+  calls = kb.get("record_theory", 0)
+  docs = result.theory_docs_written
+  if calls and docs < calls:
+    colour = "red bold" if not docs else "yellow"
+    _console.print(
+      f"  [{colour}]{docs} theory document(s) written by "
+      f"{calls} record_theory call(s)[/{colour}] — the rest were "
+      "refused (conflict, unknown id, or bad status) and persisted "
+      "nothing. A call count is not evidence the memory loop closed."
+    )
+  elif docs:
+    _console.print(f"  theory documents written: {docs}")
+  if not calls:
     _console.print(
       "  [red]no theory recorded[/red] — this hunt leaves the next one "
       "exactly where it started. The memory loop did not close."

@@ -191,6 +191,14 @@ class HuntResult:
   tool_calls: dict[str, int] = field(default_factory=dict)
   # True when the run ended by exhausting its turn budget.
   hit_turn_limit: bool = False
+  # Theory DOCUMENTS created or modified on disk during the run. Not
+  # the same number as the `record_theory` call count, and the
+  # difference is the point: a call that returns CONFLICT, or is
+  # rejected for a bad status, still counts as a call. The first
+  # daemon hunt made 18 calls and left 3 documents, and the summary
+  # said 18. A tool-call count is not evidence that anything was
+  # written down.
+  theory_docs_written: int = 0
 
   @property
   def kb_calls(self) -> dict[str, int]:
@@ -459,6 +467,7 @@ async def hunt(
     )
 
   result = HuntResult(context_items=len(prior_items))
+  before = _theory_fingerprints(kb_root)
   print(f"[hunt] claude CLI stderr -> {stderr_log_path}")
   try:
     async for msg in query(prompt=user_prompt, options=options):
@@ -508,4 +517,26 @@ async def hunt(
     except OSError:
       pass
 
+  after = _theory_fingerprints(kb_root)
+  result.theory_docs_written = sum(
+    1 for name, stamp in after.items() if before.get(name) != stamp
+  )
   return result
+
+
+def _theory_fingerprints(kb_root: Path) -> dict[str, tuple]:
+  """(size, mtime) of every theory document, keyed by filename.
+
+  Used to count what a hunt actually persisted. Comparing this before
+  and after is the only way to tell a recorded theory from a
+  record_theory call that failed — the agent is told about the
+  failure, but nothing else was.
+  """
+  out: dict[str, tuple] = {}
+  for path in (kb_root / "theories").glob("*.md"):
+    try:
+      st = path.stat()
+    except OSError:
+      continue
+    out[path.name] = (st.st_size, st.st_mtime_ns)
+  return out
