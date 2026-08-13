@@ -25,6 +25,7 @@ from harness.strategies import (
   checksum_verify,
   conntrack_lifecycle,
   cross_family_nat,
+  nat_conntrack,
   nat_edges,
   nat_lifecycle,
   oracle_divergence,
@@ -62,6 +63,7 @@ STRATEGIES = [
   pytest.param(cross_family_nat, id="cross_family_nat"),
   pytest.param(conntrack_lifecycle, id="conntrack_lifecycle"),
   pytest.param(nat_lifecycle, id="nat_lifecycle"),
+  pytest.param(nat_conntrack, id="nat_conntrack"),
   pytest.param(rate_limit_lifecycle, id="rate_limit_lifecycle"),
   pytest.param(zone_dispatch, id="zone_dispatch"),
   pytest.param(truncation, id="truncation"),
@@ -326,6 +328,166 @@ def test_nat_lifecycle_never_pre_seeds_reply_mappings():
     assert len(doc.get("sequence") or []) >= 2, cand.name
 
 
+def _nat_conntrack_replay(cand):
+  """Replay one candidate through one carried table pair.
+
+  One ConntrackTable and one NatState across every step, which is what
+  a single loaded BPF object gives the sequence. Replaying with fresh
+  state per step would pass trivially and prove nothing, since the
+  whole property is that step 2 depends on what step 1 wrote.
+  """
+  doc = yaml.safe_load(cand.pkt_yaml)
+  program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+  nat_block = (doc.get("state") or {}).get("nat") or {}
+  masq = nat_block.get("masq_ip")
+  nat = fwl_interp.NatState(
+    masq_ip=(fwl_interp._ipv4_to_int(masq) if masq else None)
+  )
+  table = fwl_interp.ConntrackTable()
+  out = []
+  for step in doc["sequence"]:
+    fields = fwl_pkt.build_packet(
+      fwl_pkt.parse_builder(step["builder"])
+    ).fields
+    got = fwl_interp.evaluate_full(
+      program, fields, {}, conntrack=table, nat=nat
+    )
+    out.append((step, got))
+  return out
+
+
+def test_nat_conntrack_steps_match_the_model():
+  """Every step's declared action is what the model computes.
+
+  `open_finding` candidates are excluded because they are SUPPOSED to
+  contradict the model — see the test below, which requires that they
+  do. Excluding them silently would be the defect this whole harness
+  exists to prevent, so the exclusion is by an explicit tag and the
+  other direction is asserted too.
+  """
+  wrong = []
+  for cand in _candidates(nat_conntrack, limit=60):
+    if "open_finding" in cand.tags:
+      continue
+    for step, got in _nat_conntrack_replay(cand):
+      want = ACTION_TO_XDP[step["expected"]["bpf_action"]]
+      if got.action.value != want:
+        wrong.append((cand.name, step["name"], want, got.action.value))
+        break
+  assert not wrong, f"nat_conntrack contradicts the model: {wrong[:3]}"
+
+
+def test_nat_conntrack_dnat_family_still_reproduces_the_finding():
+  """The DNAT reply is still dropped, and this goes stale when fixed.
+
+  finding/2026-08-13-dnat-return-path-not-tracked:
+  `fwl_snat_egress` inserts the post-NAT 5-tuple into conntrack and
+  `fwl_dnat_ingress` inserts nothing, so a port-forward's return
+  traffic is de-NAT'd correctly and then dropped by `default drop`.
+
+  Both oracles agree it drops, which is why no differential run can
+  see it — a case asserting the CORRECT behaviour is the only
+  instrument that works. When the ingress helper starts tracking its
+  flow this test fails, and that failure is the signal to drop the
+  KNOWN_RED entries rather than a regression.
+  """
+  checked = 0
+  for cand in _candidates(nat_conntrack, limit=60):
+    if "open_finding" not in cand.tags:
+      continue
+    replay = _nat_conntrack_replay(cand)
+    reply_step, reply_got = replay[-1]
+    assert reply_step["expected"]["bpf_action"] == "allow", cand.name
+    assert reply_got.action.value == ACTION_TO_XDP["drop"], (
+      f"{cand.name}: the DNAT return path is now admitted — the "
+      "finding is FIXED. Remove its KNOWN_RED entries and this test."
+    )
+    checked += 1
+  assert checked, "the open-finding reproducers vanished from the sweep"
+
+
+def test_nat_conntrack_reply_needs_the_post_nat_tuple():
+  """The point of the family, pinned as a test.
+
+  `fwl_snat_egress` inserts the POST-translation 5-tuple into
+  conntrack, and that insertion is the only reason a reply arriving
+  addressed to the masquerade address reads `established`. The
+  interpreter models it in `_track_source_nat`, separately from the
+  `fwl_nat` reply mapping — two side effects of one helper, and easy
+  to mistake for two versions of one thing when merging.
+
+  With the tracking removed, every reply step must stop being allowed.
+  If this test passes with it removed, the cases are not measuring the
+  mechanism they were written for.
+  """
+  original = fwl_interp._track_source_nat
+  fwl_interp._track_source_nat = lambda *a, **k: None
+  try:
+    still_allowed = []
+    for cand in _candidates(nat_conntrack, limit=40):
+      if "control" in cand.tags:
+        continue  # already asserts drop; it cannot regress to one
+      for step, got in _nat_conntrack_replay(cand):
+        if step["expected"]["bpf_action"] != "allow":
+          continue
+        if got.action.value == ACTION_TO_XDP["allow"]:
+          continue
+        break
+      else:
+        still_allowed.append(cand.name)
+  finally:
+    fwl_interp._track_source_nat = original
+  assert not still_allowed, (
+    "these cases pass without the post-NAT conntrack insertion, so "
+    f"they do not measure it: {still_allowed[:3]}"
+  )
+
+
+def test_nat_conntrack_has_a_negative_control():
+  """A family of all-allow cases proves nothing on its own.
+
+  A reply with no preceding outbound packet has nothing tracking it
+  under either key, so `default drop` must take it. Without this arm,
+  a policy that allowed everything would satisfy every other case.
+  """
+  controls = [
+    c for c in _candidates(nat_conntrack, limit=80)
+    if "control" in c.tags
+  ]
+  assert controls, "nat_conntrack has no negative control arm"
+  for cand in controls:
+    doc = yaml.safe_load(cand.pkt_yaml)
+    actions = {s["expected"]["bpf_action"] for s in doc["sequence"]}
+    assert actions == {"drop"}, f"{cand.name}: {actions}"
+
+
+def test_nat_conntrack_never_pre_seeds_conntrack_or_mappings():
+  """Seeding either map hands step 2 what step 1 must have created."""
+  for cand in _candidates(nat_conntrack, limit=60):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    assert "conntrack" not in (doc.get("state") or {}), cand.name
+    nat_block = (doc.get("state") or {}).get("nat") or {}
+    assert "mappings" not in nat_block, cand.name
+
+
+def test_nat_conntrack_nat_rule_cannot_match_the_reply():
+  """An unscoped NAT rule would translate the reply a second time.
+
+  Correct behaviour for such a program, and it deletes the property
+  under test — the reply would never arrive bearing the remote's
+  address. Every NAT rule in this strategy must therefore be
+  conditioned on something the reply does not satisfy.
+  """
+  for cand in _candidates(nat_conntrack, limit=60):
+    for line in cand.fw_source.splitlines():
+      stripped = line.strip()
+      if stripped.startswith(("masquerade", "snat ", "dnat ")):
+        assert " if " in stripped, (
+          f"{cand.name}: unscoped NAT rule {stripped!r} also matches "
+          "the reply"
+        )
+
+
 def test_rate_limit_lifecycle_steps_match_the_model():
   """Replay each bucket climb through one carried state dict.
 
@@ -468,11 +630,15 @@ def test_rate_limit_exhaustion_fills_the_real_map_capacity():
   map that cannot exist.
   """
   from fwl import emitter as fwl_emitter
+  # `MapNames()` with no zone is the single-object emission the BPF
+  # oracle itself uses; the capacity is a constant across scopes, so
+  # either form answers the question this asserts.
   assert "__uint(max_entries, 4096);" in fwl_emitter._emit_rl_maps(
     fwl_analyzer.analyze(fwl_parser.parse(
       "@xdp(eth0)\ndrop if pkt.proto == tcp\n"
       "     limited by rate_limit(1, per=src_port)\ndefault allow\n"
-    ))
+    )),
+    fwl_emitter.MapNames(),
   ), "emitter's rate-limit map capacity changed; update the strategy"
   seen = set()
   for cand in _candidates(rate_limit_exhaustion, limit=40):

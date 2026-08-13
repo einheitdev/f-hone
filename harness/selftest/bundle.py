@@ -372,11 +372,25 @@ BUNDLE_MUTATIONS: tuple[Mutation, ...] = (
     # so the mutated expression's value is never emitted. It is an
     # equivalent program under that emission mode and a real defect
     # under the bundle one — which is exactly the gap being named.
+    # The condition gained `or nat_active` when source NAT started
+    # tracking its flow: a program that uses NAT but never reads
+    # conntrack(pkt).state still needs the map declared, because
+    # `fwl_snat_egress` writes to it. Only the pinning is dropped
+    # here — the condition is carried through unchanged, so the
+    # mutation stays a pin defect and does not quietly become a
+    # missing-map one.
     find=(
-      "conntrack_decl = _maybe_pin(_CONNTRACK_DECL, pinned_shared) "
-      'if uses_ct else ""'
+      "conntrack_decl = (\n"
+      "    _maybe_pin(_CONNTRACK_DECL, pinned_shared)\n"
+      '    if (uses_ct or nat_active) else ""\n'
+      "  )"
     ),
-    replace='conntrack_decl = _CONNTRACK_DECL if uses_ct else ""',
+    replace=(
+      "conntrack_decl = (\n"
+      "    _CONNTRACK_DECL\n"
+      '    if (uses_ct or nat_active) else ""\n'
+      "  )"
+    ),
     oracle="bpf",
   ),
 )

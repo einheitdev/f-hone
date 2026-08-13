@@ -36,10 +36,10 @@ from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
 from .soak.report import build_digest, mail_digest
 from .strategies import (
-  boundary_probing, conntrack_lifecycle, metamorphic, nat_edges,
-  nat_lifecycle, oracle_divergence, checksum_verify, cross_family_nat,
-  pipeline_equivalence, rate_limit_exhaustion, rate_limit_lifecycle,
-  truncation, zone_dispatch,
+  boundary_probing, conntrack_lifecycle, metamorphic, nat_conntrack,
+  nat_edges, nat_lifecycle, oracle_divergence, checksum_verify,
+  cross_family_nat, pipeline_equivalence, rate_limit_exhaustion,
+  rate_limit_lifecycle, truncation, zone_dispatch,
 )
 from .strategies.runner import run_strategy
 
@@ -56,6 +56,11 @@ _STRATEGIES = {
   # Phase 5 NAT: the mapping INSTALL path, only observable
   # across two packets in one loaded program.
   "nat_lifecycle": nat_lifecycle.generate,
+  # NAT *composed with* conntrack. 201 NAT cases and 117 conntrack
+  # cases across both roots, intersection empty — which is why the
+  # composition was broken on the rig (l11_04) while the corpus stayed
+  # green. Covers the post-NAT tuple insertion that fixed it.
+  "nat_conntrack": nat_conntrack.generate,
   # The rate_limit bucket UPDATE, which no seeded
   # single-packet case can reach.
   "rate_limit_lifecycle": rate_limit_lifecycle.generate,

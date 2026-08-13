@@ -154,8 +154,8 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="a split pipeline tail-calls stage n+2 — one whole "
                 "stage of rules is never evaluated",
     target="emitter.py",
-    find="f\"  bpf_tail_call(ctx, &fwl_stages, {stage.index + 1});\\n\"",
-    replace="f\"  bpf_tail_call(ctx, &fwl_stages, {stage.index + 2});\\n\"",
+    find="f\"  bpf_tail_call(ctx, &{stages_map}, {stage.index + 1});\\n\"",
+    replace="f\"  bpf_tail_call(ctx, &{stages_map}, {stage.index + 2});\\n\"",
     oracle="bpf",
     requires="pipeline_split",
   ),
@@ -207,11 +207,11 @@ CATALOGUE: tuple[Mutation, ...] = (
     find="""    .prefixlen = 32,
     .ip = bpf_htonl(ip),
   }};
-  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, &key) != 0;""",
+  return bpf_map_lookup_elem(&{trie}, &key) != 0;""",
     replace="""    .prefixlen = 32,
     .ip = bpf_htonl(ip),
   }};
-  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, &key) == 0;""",
+  return bpf_map_lookup_elem(&{trie}, &key) == 0;""",
     oracle="bpf",
     requires="geoip",
   ),
@@ -295,7 +295,7 @@ CATALOGUE: tuple[Mutation, ...] = (
       "    struct fwl_rl_state new_st = "
       "{{ .ts = cur_ts, .count = cur + 1 }};\n"
       "    int upd_rc = bpf_map_update_elem(\n"
-      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
       "    if (cur >= {mod.threshold}) {{\n"
       "      {ct_create}return {ret};"
     ),
@@ -303,7 +303,7 @@ CATALOGUE: tuple[Mutation, ...] = (
       "    struct fwl_rl_state new_st = "
       "{{ .ts = cur_ts, .count = cur }};\n"
       "    int upd_rc = bpf_map_update_elem(\n"
-      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
       "    if (cur >= {mod.threshold}) {{\n"
       "      {ct_create}return {ret};"
     ),
@@ -382,7 +382,7 @@ CATALOGUE: tuple[Mutation, ...] = (
       "    struct fwl_rl_state new_st = "
       "{{ .ts = cur_ts, .count = cur + 1 }};\n"
       "    int upd_rc = bpf_map_update_elem(\n"
-      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
       "    if (cur >= {mod.threshold}) {{\n"
       "      {side_effect}"
     ),
@@ -390,7 +390,7 @@ CATALOGUE: tuple[Mutation, ...] = (
       "    struct fwl_rl_state new_st = "
       "{{ .ts = cur_ts, .count = cur }};\n"
       "    int upd_rc = bpf_map_update_elem(\n"
-      "      &fwl_rl_map_{idx}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
+      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
       "    if (cur >= {mod.threshold}) {{\n"
       "      {side_effect}"
     ),
@@ -408,12 +408,12 @@ CATALOGUE: tuple[Mutation, ...] = (
     target="emitter.py",
     find=(
       "  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;"
-      "\n  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, "
+      "\n  return bpf_map_lookup_elem(&{trie}, "
       "&key) != 0;"
     ),
     replace=(
       "  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;"
-      "\n  return bpf_map_lookup_elem(&fwl_geoip_{call.call_index}, "
+      "\n  return bpf_map_lookup_elem(&{trie}, "
       "&key) == 0;"
     ),
     oracle="bpf",
