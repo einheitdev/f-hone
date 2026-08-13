@@ -377,33 +377,37 @@ def test_nat_conntrack_steps_match_the_model():
   assert not wrong, f"nat_conntrack contradicts the model: {wrong[:3]}"
 
 
-def test_nat_conntrack_dnat_family_still_reproduces_the_finding():
-  """The DNAT reply is still dropped, and this goes stale when fixed.
+def test_nat_conntrack_dnat_reply_is_admitted():
+  """A port forward's reply reads ESTABLISHED — the finding is closed.
 
-  finding/2026-08-13-dnat-return-path-not-tracked:
-  `fwl_snat_egress` inserts the post-NAT 5-tuple into conntrack and
-  `fwl_dnat_ingress` inserts nothing, so a port-forward's return
-  traffic is de-NAT'd correctly and then dropped by `default drop`.
+  This test replaces `..._dnat_family_still_reproduces_the_finding`,
+  which asserted the opposite and whose docstring said that its failure
+  would be the signal to close finding/
+  2026-08-13-dnat-return-path-not-tracked rather than a regression.
+  That is what happened: `fwl_dnat_ingress` now inserts the post-NAT
+  5-tuple exactly as `fwl_snat_egress` does, so the backend's reply
+  matches under the reversed key instead of falling to `default drop`.
 
-  Both oracles agree it drops, which is why no differential run can
-  see it — a case asserting the CORRECT behaviour is the only
-  instrument that works. When the ingress helper starts tracking its
-  flow this test fails, and that failure is the signal to drop the
-  KNOWN_RED entries rather than a regression.
+  Kept, rather than deleted with the tag, because the family's whole
+  value is that the DNAT direction is asserted at all — the corpus had
+  201 NAT cases and 117 conntrack cases with an EMPTY intersection, and
+  this direction is the half that had no coverage even after the
+  intersection was filled.
   """
   checked = 0
   for cand in _candidates(nat_conntrack, limit=60):
-    if "open_finding" not in cand.tags:
+    if "dnat" not in cand.tags:
       continue
     replay = _nat_conntrack_replay(cand)
     reply_step, reply_got = replay[-1]
     assert reply_step["expected"]["bpf_action"] == "allow", cand.name
-    assert reply_got.action.value == ACTION_TO_XDP["drop"], (
-      f"{cand.name}: the DNAT return path is now admitted — the "
-      "finding is FIXED. Remove its KNOWN_RED entries and this test."
+    assert reply_got.action.value == ACTION_TO_XDP["allow"], (
+      f"{cand.name}: the DNAT return path is dropped again — "
+      "fwl_dnat_ingress has stopped tracking its flow, which also "
+      "leaves its reply mappings with no anchor for the collector."
     )
     checked += 1
-  assert checked, "the open-finding reproducers vanished from the sweep"
+  assert checked, "the DNAT reproducers vanished from the sweep"
 
 
 def test_nat_conntrack_reply_needs_the_post_nat_tuple():

@@ -88,8 +88,8 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="L4 checksum delta applied only when the address did "
                 "NOT change — SNAT leaves a stale checksum",
     target="emitter.py",
-    find="if (old_saddr == new_saddr) return;",
-    replace="if (old_saddr != new_saddr) return;",
+    find="if (old_saddr == new_saddr) return 0;",
+    replace="if (old_saddr != new_saddr) return 0;",
     oracle="bpf",
     requires="output_packet",
   ),
@@ -185,15 +185,8 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="SNAT never installs the reply mapping — return "
                 "traffic is not de-NATed and the connection is one-way",
     target="emitter.py",
-    find="""  struct fwl_nat_value rv = {
-    .new_addr = old_saddr, .new_port = bpf_ntohs(sport),
-    .nat_type = FWL_NAT_DNAT,
-  };
-  bpf_map_update_elem(&fwl_nat, &rk, &rv, BPF_ANY);""",
-    replace="""  struct fwl_nat_value rv = {
-    .new_addr = old_saddr, .new_port = bpf_ntohs(sport),
-    .nat_type = FWL_NAT_DNAT,
-  };""",
+    find="""  if (fwl_nat_claim(&rk, &rv, has_ports, &got) != 0) return -1;""",
+    replace="""  got = rk.dst_port;""",
     oracle="bpf",
     requires="nat",
   ),
@@ -254,15 +247,8 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="DNAT never installs its reply mapping — the backend's "
                 "replies leave with the internal address exposed",
     target="emitter.py",
-    find="""  struct fwl_nat_value rv = {
-    .new_addr = old_daddr, .new_port = bpf_ntohs(old_dport),
-    .nat_type = FWL_NAT_SNAT,
-  };
-  bpf_map_update_elem(&fwl_nat, &rk, &rv, BPF_ANY);""",
-    replace="""  struct fwl_nat_value rv = {
-    .new_addr = old_daddr, .new_port = bpf_ntohs(old_dport),
-    .nat_type = FWL_NAT_SNAT,
-  };""",
+    find="""  if (fwl_nat_claim(&rk, &rv, 0, &got) != 0) return -1;""",
+    replace="""  got = rk.dst_port;""",
     oracle="bpf",
     requires="nat",
   ),
