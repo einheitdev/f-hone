@@ -162,6 +162,31 @@ def test_every_call_in_one_session_persists(tmp_path):
   assert "status: refuted" in latest
 
 
+def test_a_refusal_before_the_document_exists_resolves_on_the_create(
+  tmp_path
+):
+  """The refused call could only name a title; the create reports an id.
+
+  These are the same theory and must key the same way, or every
+  refusal the agent went on to fix reads as a lost theory and the
+  step goes red on a hunt that lost nothing. That is the exact shape
+  of the counter this fix replaces.
+  """
+  kb_root = _kb(tmp_path)
+  ledger = TheoryLedger()
+  ledger.note_refusal("", "")  # unnamed, and therefore never resolved
+  _call(kb_root, ledger, title="conntrack drop path", hypothesis="bad")
+  assert [r.target for r in ledger.unresolved()] == [""]
+
+  ledger = TheoryLedger()
+  ledger.note_refusal("conntrack-drop-path", "'surface' is required")
+  out = _call(
+    kb_root, ledger, title="conntrack drop path", hypothesis="h",
+  )
+  assert out.startswith(("Created", "OVERWROTE")), out
+  assert ledger.unresolved() == [], [r.target for r in ledger.records]
+
+
 def test_a_placeholder_base_hash_on_a_missing_document_creates_it(tmp_path):
   """A compare-and-set against nothing guards nothing."""
   kb_root = _kb(tmp_path)

@@ -281,6 +281,9 @@ def write_theory(
   return path, is_new
 
 
+_DATE_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}-")
+
+
 def target_key(doc_id: str | None, title: str | None) -> str:
   """Which theory a `record_theory` call was aiming at.
 
@@ -288,9 +291,16 @@ def target_key(doc_id: str | None, title: str | None) -> str:
   before one exists — when their titles mint the same slug. Used to
   decide whether a refused call was later retried successfully or
   whether its content is simply gone.
+
+  The minted date prefix is stripped, so the call that was refused
+  before the document existed (which could only name a title) and the
+  one that created it (which reports `theory/<date>-<slug>`) land on
+  the same key. Without that, every refusal that the agent then fixed
+  would be reported as a lost theory.
   """
   if doc_id:
-    return str(doc_id).strip().split("/", 1)[-1]
+    stem = str(doc_id).strip().split("/", 1)[-1]
+    return _DATE_PREFIX.sub("", stem)
   if title:
     return slugify(str(title))
   return ""
@@ -327,13 +337,16 @@ class TheoryLedger:
 
   def note_persist(self, target: str, digest: str) -> None:
     """Record a write verified present on disk."""
+    target = target_key(target, None)
     self.records.append(TheoryWriteRecord(target, True, "persisted"))
     if target:
       self._written[target] = digest
 
   def note_refusal(self, target: str, detail: str) -> None:
     """Record a call that persisted nothing, and why."""
-    self.records.append(TheoryWriteRecord(target, False, detail))
+    self.records.append(
+      TheoryWriteRecord(target_key(target, None), False, detail)
+    )
 
   def wrote(self, target: str) -> str | None:
     """Digest this hunt last wrote for `target`, if any.
@@ -342,7 +355,7 @@ class TheoryLedger:
     what this hunt wrote a moment ago, the "other writer" is itself,
     and re-reading and retrying loses nobody's update.
     """
-    return self._written.get(target)
+    return self._written.get(target_key(target, None))
 
   @property
   def calls(self) -> int:
