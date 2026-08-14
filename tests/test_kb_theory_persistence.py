@@ -55,19 +55,26 @@ def _registered_schemas(kb_root):
   return asyncio.run(go())
 
 
-def test_only_title_and_hypothesis_are_required(tmp_path):
+def test_the_transport_refuses_nothing_the_tool_can_answer(tmp_path):
   """The schema the model sees must match what the tool actually needs.
 
   This is the majority of the loss and it is invisible from inside the
   tool: the rejection happens in the MCP layer, so `apply_record_theory`
   never runs and nothing it could report would have shown it.
+
+  `required` is empty rather than [title, hypothesis] because the
+  requirement is CONDITIONAL — an update needs neither — and a schema
+  cannot say that. A missing title on a new theory is refused by the
+  tool, which can name the theory, count the refusal and tell the
+  agent what to do; the transport can do none of those. Measured: the
+  23:40 hunt lost a call to `'title' is a required property` on an
+  update whose title was already on disk.
   """
   schemas = _registered_schemas(_kb(tmp_path))
   schema = schemas["record_theory"]
-  assert sorted(schema["required"]) == ["hypothesis", "title"], (
-    "a record_theory call omitting an optional field is rejected "
-    "before the tool runs, and the agent is told a field is required "
-    "that the tool's own description calls optional"
+  assert schema["required"] == [], (
+    "a record_theory call is rejected before the tool runs, so the "
+    "refusal cannot be attributed, counted, or explained"
   )
   # The optional ones must still be OFFERED — a schema that fixes the
   # rejection by dropping the fields would lose the content instead.
@@ -185,6 +192,54 @@ def test_a_refusal_before_the_document_exists_resolves_on_the_create(
   )
   assert out.startswith(("Created", "OVERWROTE")), out
   assert ledger.unresolved() == [], [r.target for r in ledger.records]
+
+
+def test_an_update_keeps_what_it_does_not_restate(tmp_path):
+  """A write that persists and loses the content is still a loss.
+
+  The theory IS the reasoning. An update carrying only the outcome
+  used to replace the rationale and the falsification plan with
+  "(not stated)" and report `Updated` — measured on a real hunt, and
+  indistinguishable from a healthy write in every count there is.
+  """
+  kb_root = _kb(tmp_path)
+  ledger = TheoryLedger()
+  created = _call(
+    kb_root, ledger, title="v6 ports honour both families",
+    hypothesis="v6 TCP:80 reaches rule 5", surface="v6-activation",
+    rationale="the docstring claims both families",
+    falsification="send a v6 frame to 80 and read the action",
+    tests="corpus/a.pkt",
+  )
+  doc_id = created.split()[1]
+
+  out = _call(
+    kb_root, ledger, doc_id=doc_id, status="refuted",
+    outcome="all three probes hit their allow rule",
+  )
+  assert out.startswith("Updated"), out
+  text = theory_path(kb_root, doc_id).read_text(encoding="utf-8")
+  assert "the docstring claims both families" in text
+  assert "send a v6 frame to 80" in text
+  assert "corpus/a.pkt" in text
+  assert "surface: v6-activation" in text
+  assert "# v6 ports honour both families" in text
+  assert "all three probes" in text
+  assert "status: refuted" in text
+  assert "(not stated)" not in text
+  assert ledger.persisted == 2
+
+
+def test_a_new_theory_still_needs_a_title_and_says_so(tmp_path):
+  """The conditional half of the same rule, refused where it can be
+  attributed and counted rather than in the transport."""
+  ledger = TheoryLedger()
+  out = _call(
+    _kb(tmp_path), ledger, hypothesis="something", surface="nat",
+  )
+  assert "required for a NEW theory" in out, out
+  assert ledger.persisted == 0
+  assert len(ledger.unresolved()) == 1
 
 
 def test_a_placeholder_base_hash_on_a_missing_document_creates_it(tmp_path):

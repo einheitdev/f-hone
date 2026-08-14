@@ -24,7 +24,8 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 from .index import KnowledgeIndex
 from .theories import (
   STATUSES, TheoryConflict, TheoryDraft, TheoryLedger, content_hash,
-  hash_matches, normalize_expected_hash, target_key, write_theory,
+  hash_matches, load_theory, normalize_expected_hash, target_key,
+  write_theory,
 )
 
 SERVER_NAME = "kb"
@@ -176,15 +177,23 @@ def build_server(kb_root: Path, *, ledger: TheoryLedger | None = None):
     "theory BEFORE testing it (status=open), then call again with the same "
     "doc_id and status=confirmed or refuted once you have evidence. A "
     "refuted theory is a real result — it stops the next hunt wasting its "
-    "budget on the same idea. Only title and hypothesis are required.",
+    "budget on the same idea. A new theory needs title and hypothesis; an "
+    "update needs only doc_id plus the fields that change, and carries "
+    "everything else over.",
     _schema({
       "title": {
         "type": "string",
-        "description": "One-line name for the hypothesis. Required.",
+        "description": (
+          "One-line name for the hypothesis. Required for a NEW "
+          "theory; carried over when you pass a doc_id."
+        ),
       },
       "hypothesis": {
         "type": "string",
-        "description": "The claim, in one or two sentences. Required.",
+        "description": (
+          "The claim, in one or two sentences. Required for a NEW "
+          "theory; carried over when you pass a doc_id."
+        ),
       },
       "surface": {
         "type": "string",
@@ -225,7 +234,7 @@ def build_server(kb_root: Path, *, ledger: TheoryLedger | None = None):
           "the theory in the meantime. Omit it if you do not have one."
         ),
       },
-    }, ["title", "hypothesis"]),
+    }, []),
   )
   async def record_theory(args: dict[str, Any]) -> dict[str, Any]:
     return apply_record_theory(kb_root, args, index=index, ledger=ledger)
@@ -270,32 +279,51 @@ def apply_record_theory(
       ledger.note_refusal(target, body.split("\n", 1)[0][:160])
     return _text(body)
 
-  status = str(args.get("status") or "open")
+  requested_id = args.get("doc_id") or None
+  # An update inherits what it does not restate. A theory is mostly
+  # reasoning, and a second call carrying only the outcome used to
+  # replace the rationale and the falsification plan with
+  # "(not stated)" — a write that persisted, counted clean, and lost
+  # the content anyway. Measured on the 2026-08-14 23:40 hunt.
+  prior = load_theory(kb_root, requested_id) if requested_id else None
+
+  def field(key: str, fallback: str) -> str:
+    given = str(args.get(key) or "").strip()
+    if given:
+      return given
+    return getattr(prior, key) if prior is not None else fallback
+
+  status = field("status", "open")
   if status not in STATUSES:
     return refuse(
       f"status must be one of {', '.join(STATUSES)} (got {status!r})"
     )
-  title = str(args.get("title") or "").strip()
-  hypothesis = str(args.get("hypothesis") or "").strip()
+  title = field("title", "")
+  hypothesis = field("hypothesis", "")
   if not title or not hypothesis:
-    return refuse("Both title and hypothesis are required.")
+    return refuse(
+      "Both title and hypothesis are required for a NEW theory. "
+      "To update one, pass its doc_id and only the fields that "
+      "change — everything else is carried over."
+    )
 
   def _csv(key: str) -> tuple[str, ...]:
     raw = str(args.get(key) or "").strip()
+    if not raw:
+      return getattr(prior, key) if prior is not None else ()
     return tuple(p.strip() for p in raw.split(",") if p.strip())
 
   draft = TheoryDraft(
     title=title,
     hypothesis=hypothesis,
-    surface=str(args.get("surface") or "unknown"),
-    rationale=str(args.get("rationale") or "(not stated)"),
-    falsification=str(args.get("falsification") or "(not stated)"),
-    outcome=str(args.get("outcome") or "(open — not yet tested)"),
+    surface=field("surface", "unknown"),
+    rationale=field("rationale", "(not stated)"),
+    falsification=field("falsification", "(not stated)"),
+    outcome=field("outcome", "(open — not yet tested)"),
     status=status,
     tests=_csv("tests"),
     evidence=_csv("evidence"),
   )
-  requested_id = args.get("doc_id") or None
   expected = normalize_expected_hash(args.get("base_hash"))
   note = ""
   try:

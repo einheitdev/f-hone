@@ -75,6 +75,57 @@ class TheoryDraft:
   evidence: tuple[str, ...] = ()
 
 
+_SECTION = re.compile(r"^## (.+)$", re.MULTILINE)
+
+_SECTION_FIELDS = {
+  "Hypothesis": "hypothesis",
+  "Why it is plausible": "rationale",
+  "How to falsify it": "falsification",
+  "Outcome": "outcome",
+}
+
+
+def load_theory(kb_root: Path, doc_id: str) -> TheoryDraft | None:
+  """Read a theory back into a draft, or None if it is not there.
+
+  Exists so an UPDATE can inherit what it does not restate. A theory
+  is mostly reasoning — why the idea is plausible, how it would be
+  falsified — and a second call carrying only the outcome used to
+  overwrite all of it with "(not stated)". The write persisted, the
+  count was clean, and the content was gone: the same loss as a
+  refused write, wearing a success message.
+  """
+  try:
+    text = theory_path(kb_root, doc_id).read_text(encoding="utf-8")
+  except OSError:
+    return None
+  fields: dict[str, object] = {}
+  body = text
+  if text.startswith("---\n"):
+    end = text.find("\n---\n", 4)
+    if end != -1:
+      body = text[end + 5:]
+      for line in text[4:end].splitlines():
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key in ("status", "surface") and value:
+          fields[key] = value
+        elif key in ("tests", "evidence"):
+          items = value.strip("[]").split(",")
+          fields[key] = tuple(p.strip() for p in items if p.strip())
+  heading = re.search(r"^# (.+)$", body, re.MULTILINE)
+  fields["title"] = heading.group(1).strip() if heading else doc_id
+  marks = list(_SECTION.finditer(body))
+  for i, mark in enumerate(marks):
+    name = mark.group(1).strip()
+    if name not in _SECTION_FIELDS:
+      continue
+    stop = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+    fields[_SECTION_FIELDS[name]] = body[mark.end():stop].strip()
+  fields.setdefault("hypothesis", "")
+  return TheoryDraft(**fields)  # type: ignore[arg-type]
+
+
 class TheoryConflict(RuntimeError):
   """Raised when a theory changed under a compare-and-set write.
 
