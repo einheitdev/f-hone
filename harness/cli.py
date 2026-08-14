@@ -1029,9 +1029,18 @@ def selftest(
   observe a defect that is a property of the artifact set rather than
   of any single program.
 
+  The bundle section reports THREE verdicts per mutation, not two.
+  `unrepresentable` means the compiler now refuses to BUILD that
+  planted defect — a product improvement that obsoletes a positive
+  control. It is counted apart from detected and undetected and
+  excluded from the detection denominator, and a catalogue in which
+  nothing can still be planted fails the run: those scenarios would
+  print the same green against a working compiler and a broken one.
+
   Exits non-zero if any mutation went undetected, if a mutation could
-  not be applied, if the baseline corpus was not green, or if a bundle
-  scenario did not do what it declares.
+  not be applied, if the baseline corpus was not green, if a bundle
+  scenario did not do what it declares, or if the bundle catalogue has
+  no plantable defect left.
   """
   chosen = CATALOGUE
   if only:
