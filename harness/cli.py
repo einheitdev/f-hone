@@ -918,9 +918,16 @@ def soak(
   _console.print(
     f"[bold]hone soak[/bold]  kb={kb}  fwl={fwl_repo}  uid={os.geteuid()}"
   )
-  report = run_cycle(cfg)
 
-  for step in report.steps:
+  def show(step) -> None:
+    """Print one step the moment it finishes.
+
+    Streamed rather than batched at the end: a cycle measures 75-90
+    minutes, and `preflight` — the line that decides whether anything
+    else this weekend is evidence — is known within seconds. The
+    runbook tells the operator to read it before walking away, so it
+    has to reach the journal before then.
+    """
     colour = {
       "ok": "green", "findings": "red bold",
       "failed": "red bold", "skipped": "yellow",
@@ -929,6 +936,8 @@ def soak(
       f"[{colour}]{step.status:<9}[/{colour}] {step.name:<28} "
       f"{step.seconds:6.1f}s  {step.detail}"
     )
+
+  report = run_cycle(cfg, on_step=show)
 
   if report.aborted:
     _console.print(f"\n[red bold]soak aborted[/red bold]: {report.aborted}")

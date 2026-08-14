@@ -24,6 +24,13 @@ Environment=STATE_DIR=/var/log/f-hone/soak
 # deb-02's 2G /tmp and a run died on ENOSPC.
 Environment=TMPDIR=/var/tmp
 
+# Unbuffered, so each step reaches the journal as it finishes rather
+# than in one burst at the end of a 75-90 minute cycle. The runbook
+# tells the operator to read the preflight line before walking away;
+# that line is known within seconds and must not sit in a pipe buffer
+# for an hour and a half.
+Environment=PYTHONUNBUFFERED=1
+
 # Operator-supplied secrets and overrides. `-` means the file is
 # optional, so an unconfigured host still starts. This is where
 # ANTHROPIC_API_KEY belongs: the hunt step drives the `claude` CLI,

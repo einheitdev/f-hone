@@ -331,3 +331,45 @@ def test_a_cycle_that_cannot_hunt_is_not_a_clean_cycle() -> None:
   report.steps.append(engine.StepResult(name="preflight", status="ok"))
   report.steps.append(engine.StepResult(name="hunt", status="failed"))
   assert not report.ok
+
+
+def test_run_cycle_streams_each_step_as_it_finishes(
+  tmp_path, monkeypatch
+) -> None:
+  """A cycle measures 75-90 minutes. Batching the report until the end
+  put `preflight` — known within seconds, and the line that decides
+  whether anything else is evidence — an hour and a half out of reach."""
+  cfg = _cfg(tmp_path, state_dir=tmp_path / "state")
+  monkeypatch.setattr(
+    engine, "preflight_oracles", lambda *a, **k: "bpf oracle OK"
+  )
+  monkeypatch.setattr(engine, "hunt_capability", lambda: (True, "hunt OK"))
+  for name in (
+    "_step_regress", "_step_selftest", "_step_bundle",
+    "_step_branch_coverage", "_step_hunt", "_step_tune",
+  ):
+    monkeypatch.setattr(
+      engine, name,
+      lambda cfg, _n=name: engine.StepResult(name=_n, status="ok"),
+    )
+  monkeypatch.setattr(engine, "_steps_fuzz", lambda cfg: [])
+  seen = []
+  report = engine.run_cycle(cfg, on_step=seen.append)
+  assert [s.name for s in seen] == [s.name for s in report.steps]
+  assert seen[0].name == "preflight"
+
+
+def test_a_failed_preflight_is_streamed_before_the_abort(
+  tmp_path, monkeypatch
+) -> None:
+  cfg = _cfg(tmp_path)
+
+  def boom(*a, **k):
+    raise engine.OraclePreflightError("not root")
+
+  monkeypatch.setattr(engine, "preflight_oracles", boom)
+  seen = []
+  report = engine.run_cycle(cfg, on_step=seen.append)
+  assert report.aborted
+  assert [s.name for s in seen] == ["preflight"]
+  assert seen[0].status == "failed"

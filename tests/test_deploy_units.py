@@ -130,3 +130,10 @@ def test_scratch_is_disk_backed_and_writable():
     f"{scratch} is not in ReadWritePaths, so ProtectSystem=strict "
     "makes it read-only and every compile fails"
   )
+
+
+def test_the_soak_unit_is_unbuffered():
+  """Streamed steps are pointless if they sit in a pipe buffer until
+  the cycle ends, which is exactly what systemd's stdout is."""
+  text = (STAGING / "hone-soak.service").read_text()
+  assert "Environment=PYTHONUNBUFFERED=1" in text

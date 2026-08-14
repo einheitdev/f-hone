@@ -258,18 +258,32 @@ def _entropy_seed() -> int:
   return random.SystemRandom().getrandbits(32)
 
 
-def run_cycle(cfg: SoakConfig) -> SoakReport:
-  """Run one full soak cycle. Aborts early if preflight fails."""
+def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
+  """Run one full soak cycle. Aborts early if preflight fails.
+
+  `on_step` is called with each StepResult as it completes. Pass it.
+  A cycle measures 75-90 minutes and the whole report used to print at
+  the end of it, so the two lines that decide whether the weekend means
+  anything — `preflight`, which is known within seconds, and
+  `selftest`, the cycle's licence to report green — were invisible for
+  an hour and a half. The runbook tells the operator to read them
+  before walking away; they have to exist by then.
+  """
   started = datetime.now(timezone.utc).isoformat(timespec="seconds")
   report = SoakReport(started=started)
+
+  def emit(step: StepResult) -> StepResult:
+    """Record a step and stream it to the caller."""
+    report.steps.append(step)
+    if on_step is not None:
+      on_step(step)
+    return step
 
   try:
     detail = preflight_oracles(cfg.fwl_bin)
   except OraclePreflightError as exc:
     report.aborted = str(exc)
-    report.steps.append(
-      StepResult(name="preflight", status="failed", detail=str(exc))
-    )
+    emit(StepResult(name="preflight", status="failed", detail=str(exc)))
     return report
   # The hunt's capability is reported HERE, in the line the runbook
   # tells the operator to read, rather than only at the hunt step
@@ -282,18 +296,16 @@ def run_cycle(cfg: SoakConfig) -> SoakReport:
     detail += f"; HUNT CANNOT RUN — {hunt_detail}"
   else:
     detail += f"; {hunt_detail}"
-  report.steps.append(
-    StepResult(name="preflight", status="ok", detail=detail)
-  )
+  emit(StepResult(name="preflight", status="ok", detail=detail))
 
-  report.steps.append(_step_regress(cfg))
-  report.steps.append(_step_selftest(cfg))
-  report.steps.append(_step_bundle(cfg))
-  report.steps.append(_step_branch_coverage(cfg))
+  emit(_step_regress(cfg))
+  emit(_step_selftest(cfg))
+  emit(_step_bundle(cfg))
+  emit(_step_branch_coverage(cfg))
   for step in _steps_fuzz(cfg):
-    report.steps.append(step)
-  report.steps.append(_step_hunt(cfg))
-  report.steps.append(_step_tune(cfg))
+    emit(step)
+  emit(_step_hunt(cfg))
+  emit(_step_tune(cfg))
   _record_cycle(cfg, report)
   return report
 
