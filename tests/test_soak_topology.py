@@ -225,7 +225,10 @@ def test_losing_the_box_mid_cycle_aborts_at_that_step(
   _patch(monkeypatch, fake)
   report = engine.run_cycle(_cfg(tmp_path))
   assert not report.ok
-  assert "REMOTE UNREACHABLE" in report.aborted
+  # Not "unreachable": the probe answered seconds ago, so this is the
+  # step failing to produce a result. Naming it as a network problem
+  # would send the operator to the wrong machine.
+  assert "REMOTE STEP PRODUCED NO RESULT" in report.aborted
   assert [s.name for s in report.steps] == [
     "preflight", "regress", "selftest",
   ]

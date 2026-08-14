@@ -612,7 +612,11 @@ def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
     try:
       steps = _dispatch(cfg, name, previous)
     except RemoteUnavailable as exc:
-      return abort(name, f"REMOTE UNREACHABLE — {exc}")
+      # Not "unreachable": the box answered the probe seconds ago, so
+      # this is the step itself failing to produce a result — a broken
+      # deployment, a killed session, a full disk. Naming it as a
+      # network problem would send the operator to the wrong machine.
+      return abort(name, f"REMOTE STEP PRODUCED NO RESULT — {exc}")
     for step in steps:
       if step.name == "coverage" and "uncovered" in step.data:
         _write_coverage(cfg, int(step.data["uncovered"]))
