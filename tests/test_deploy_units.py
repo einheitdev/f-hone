@@ -111,3 +111,22 @@ def test_the_unit_reads_the_env_file_the_preflight_names():
       f"{name} does not read the env file the hunt preflight tells "
       "the operator to write"
     )
+
+
+def test_scratch_is_disk_backed_and_writable():
+  """A tmpfs that fills kills a corpus run mid-measurement, and a
+  measurement that dies halfway reports a partial number that looks
+  like a whole one. It has happened: 84,000 leaked compile dirs filled
+  deb-02's 2G /tmp and a run died on ENOSPC."""
+  text = (STAGING / "hone-soak.service").read_text()
+  match = re.search(r"Environment=TMPDIR=(\S+)", text)
+  assert match, "the soak unit sets no TMPDIR"
+  scratch = match.group(1)
+  assert scratch != "/tmp", (
+    "TMPDIR points at /tmp, which PrivateTmp=true makes a tmpfs"
+  )
+  rw = re.search(r"ReadWritePaths=(.+)", text)
+  assert rw and scratch in rw.group(1).split(), (
+    f"{scratch} is not in ReadWritePaths, so ProtectSystem=strict "
+    "makes it read-only and every compile fails"
+  )
