@@ -1009,8 +1009,8 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   """Run each fuzz strategy with a fresh seed."""
   from ..strategies import (
     boundary_probing, checksum_verify, conntrack_lifecycle,
-    metamorphic, nat_edges, nat_lifecycle, oracle_divergence,
-    pipeline_equivalence, rate_limit_exhaustion,
+    ethertype, metamorphic, nat_edges, nat_lifecycle,
+    oracle_divergence, pipeline_equivalence, rate_limit_exhaustion,
     rate_limit_lifecycle, truncation, zone_dispatch,
   )
   from ..strategies.runner import run_strategy
@@ -1090,6 +1090,13 @@ def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
   steps.append(_timed(
     "fuzz:nat_edges",
     lambda: run_gen("nat_edges", nat_edges.generate()),
+  ))
+  # The frames the deployment network actually carries. The branch it
+  # exists to reach had never been taken in 1434 cases, and stray
+  # non-IP traffic is the normal load on a flat L2 office LAN.
+  steps.append(_timed(
+    "fuzz:ethertype",
+    lambda: run_gen("ethertype", ethertype.generate()),
   ))
 
   # Metamorphic relations need no oracle, so they get their own step:

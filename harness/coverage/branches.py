@@ -117,11 +117,25 @@ class Instrumented:
 
   source: str
   sites: tuple[BranchSite, ...]
+  # Operand-level sites, when `instrument(..., operands=True)`. Their
+  # slots follow the branch slots in the same global array — see
+  # `operand_base`. Empty by default, so the `if`-level instrument is
+  # bit-for-bit what it was.
+  operand_sites: tuple = ()
+  # Conditions the operand pass declined to decompose, with reasons.
+  # Reported, never dropped: an operand nobody measured must not read
+  # as an operand nobody needs.
+  unprobeable: tuple = ()
+
+  @property
+  def operand_base(self) -> int:
+    """First slot of the operand region."""
+    return 2 * len(self.sites)
 
   @property
   def slots(self) -> int:
     """Length of the counter array."""
-    return 2 * len(self.sites)
+    return 2 * (len(self.sites) + len(self.operand_sites))
 
 
 # --- normalisation ---------------------------------------------------
@@ -343,11 +357,15 @@ def _hit(slot: int) -> str:
   return f" {COVERAGE_ARRAY}[{slot}]++;"
 
 
-def instrument(c_source: str) -> Instrumented:
+def instrument(c_source: str, operands: bool = False) -> Instrumented:
   """Rewrite emitted C so every `if` records which arm it took.
 
   Args:
     c_source: the C `emitter.emit()` produced, unmodified.
+    operands: also insert an operand-level probe before each compound
+      condition. Off by default, so the `if`-level instrument that
+      drove the last two rounds is bit-for-bit what it was and its
+      numbers stay comparable.
 
   Returns:
     The instrumented source and the site table describing what each
@@ -359,6 +377,9 @@ def instrument(c_source: str) -> Instrumented:
   """
   sites: list[BranchSite] = []
   edits: list[_Edit] = []
+  probes: list[tuple[int, str]] = []
+  op_sites: list = []
+  unprobeable: list = []
   i, n = 0, len(c_source)
   while i < n:
     ch = c_source[i]
@@ -379,11 +400,58 @@ def instrument(c_source: str) -> Instrumented:
     if word != "if" or (i > 0 and c_source[i - 1] in _ID_CHARS):
       i += len(word)
       continue
+    at = i
     i = _instrument_if(c_source, i, sites, edits)
+    if operands:
+      probes.append((at, sites[-1]))
+  # The operand region starts after every branch slot, so its base is
+  # only known once the whole file has been scanned. Two passes rather
+  # than a placeholder substitution: the slot arithmetic then happens
+  # once, in integers, where it can be read.
+  if operands:
+    _emit_operand_probes(
+      c_source, probes, 2 * len(sites), edits, op_sites, unprobeable
+    )
   return Instrumented(
-    source=_apply(c_source, edits, len(sites)),
+    source=_apply(c_source, edits, len(sites) + len(op_sites)),
     sites=tuple(sites),
+    operand_sites=tuple(op_sites),
+    unprobeable=tuple(unprobeable),
   )
+
+
+def _emit_operand_probes(
+  src: str, probes: list, base: int, edits: list, op_sites: list,
+  unprobeable: list,
+) -> None:
+  """Insert one probe block before each decomposable `if`."""
+  from . import operands as operands_mod
+
+  for at, site in probes:
+    # `else if` has nowhere to put a probe block that is not between
+    # `else` and `if`. Refused structurally rather than
+    # mis-instrumented.
+    if src[:at].rstrip().endswith("else"):
+      unprobeable.append(operands_mod.Unprobeable(
+        condition=site.condition, line=site.line,
+        reason="`else if` — no statement position before the `if`",
+      ))
+      continue
+    text, sites, refused = operands_mod.probe_block(
+      site.condition, base + 2 * len(op_sites), site.line
+    )
+    if refused is not None:
+      unprobeable.append(refused)
+      continue
+    if not text:
+      continue  # no `&&`/`||`: the `if` counters say it all already
+    offset = len(op_sites)
+    for one in sites:
+      op_sites.append(operands_mod.OperandSite(
+        index=offset + one.index, text=one.text, depth=one.depth,
+        condition=one.condition, line=one.line,
+      ))
+    edits.append(_Edit(offset=at, text=text, seq=-2, closing=False))
 
 
 def _instrument_if(
@@ -613,6 +681,11 @@ class CaseOutcome:
   detail: str = ""
   sites: tuple[BranchSite, ...] = ()
   counters: tuple[int, ...] = ()
+  # Operand-level sites and where their region starts in `counters`.
+  operand_sites: tuple = ()
+  operand_base: int = 0
+  # Conditions the operand pass declined to decompose, with reasons.
+  unprobeable: tuple = ()
   # True when the SAME program was also run uninstrumented and both
   # returned the same XDP action. This is the instrument's control
   # arm: without it a coverage map is a confident description of a
@@ -637,6 +710,20 @@ class BranchTally:
   site_outcomes_hit: int = 0
   # Measured cases whose instrumented and uninstrumented runs agreed.
   parity_checked: int = 0
+  # --- operand level, populated only when the sweep asked for it ---
+  # normalized operand -> [true hits, false hits]
+  operand_hits: dict = field(default_factory=dict)
+  operand_example: dict = field(default_factory=dict)
+  operand_programs: dict = field(default_factory=dict)
+  # normalized operand -> an example of the condition it sits in, so
+  # the backlog says which rule the conjunct belongs to.
+  operand_condition: dict = field(default_factory=dict)
+  # reason -> how many conditions were refused for it.
+  unprobeable: dict = field(default_factory=dict)
+  # Root operands whose counters disagreed with the enclosing `if`'s.
+  # The per-site control arm: two evaluations of one predicate in one
+  # scope that differ mean the probe changed the program.
+  root_mismatches: list = field(default_factory=list)
 
   def add(self, outcome: CaseOutcome) -> None:
     """Fold one measured case into the tally."""
@@ -644,6 +731,7 @@ class BranchTally:
     if outcome.status != "measured":
       return
     self.parity_checked += outcome.parity_checked
+    self._add_operands(outcome)
     seen: set[str] = set()
     for site in outcome.sites:
       key = site.key
@@ -658,6 +746,73 @@ class BranchTally:
       row[1] += false_hits
       self.site_outcomes += 2
       self.site_outcomes_hit += bool(true_hits) + bool(false_hits)
+
+  def _add_operands(self, outcome: CaseOutcome) -> None:
+    """Fold one case's operand probes into the tally.
+
+    The ROOT of each condition is not folded into the backlog — the
+    `if` already counts that predicate. It is used as a control
+    instead: root counters that disagree with the enclosing `if`'s
+    mean the probe changed the program, and a coverage map of a
+    program the compiler did not emit is worse than none.
+    """
+    for reason in outcome.unprobeable:
+      self.unprobeable[reason] = self.unprobeable.get(reason, 0) + 1
+    if not outcome.operand_sites:
+      return
+    by_line = {s.line: s for s in outcome.sites}
+    seen: set[str] = set()
+    for site in outcome.operand_sites:
+      slot = outcome.operand_base + 2 * site.index
+      if slot + 1 >= len(outcome.counters):
+        continue
+      true_hits = outcome.counters[slot]
+      false_hits = outcome.counters[slot + 1]
+      if site.depth == 0:
+        owner = by_line.get(site.line)
+        if owner is not None:
+          want = (
+            outcome.counters[2 * owner.index],
+            outcome.counters[2 * owner.index + 1],
+          )
+          if (true_hits, false_hits) != want:
+            self.root_mismatches.append(
+              f"{outcome.path.name}:{site.line} probe "
+              f"{(true_hits, false_hits)} vs if {want}"
+            )
+        continue
+      key = site.key
+      row = self.operand_hits.setdefault(key, [0, 0])
+      self.operand_example.setdefault(key, site.text)
+      self.operand_condition.setdefault(key, site.condition)
+      if key not in seen:
+        seen.add(key)
+        self.operand_programs[key] = (
+          self.operand_programs.get(key, 0) + 1
+        )
+      row[0] += true_hits
+      row[1] += false_hits
+
+  def uncovered_operands(self) -> list[tuple[str, str, str, int]]:
+    """Operands with an outcome no corpus case ever produced.
+
+    Returns (normalized operand, missing outcome, the condition it
+    sits in, programs), sorted by how many programs contain it.
+    """
+    rows: list[tuple[str, str, str, int]] = []
+    for key, (true_hits, false_hits) in self.operand_hits.items():
+      missing = []
+      if not true_hits:
+        missing.append("true")
+      if not false_hits:
+        missing.append("false")
+      for outcome in missing:
+        rows.append((
+          key, outcome, self.operand_condition.get(key, ""),
+          self.operand_programs.get(key, 0),
+        ))
+    rows.sort(key=lambda r: (-r[3], r[0], r[1]))
+    return rows
 
   @property
   def measured(self) -> int:
@@ -698,6 +853,7 @@ def measure_corpus(
   *,
   limit: int = 0,
   verify_parity: bool = True,
+  operands: bool = False,
   progress=None,
 ) -> BranchTally:
   """Run every corpus case through an instrumented build of its policy.
@@ -728,7 +884,7 @@ def measure_corpus(
       break
     outcome = _measure_one(
       path, analyzer, emitter, parser, pkt, runner, FwlException,
-      verify_parity,
+      verify_parity, operands,
     )
     tally.add(outcome)
     if progress:
@@ -738,7 +894,7 @@ def measure_corpus(
 
 def _measure_one(
   path: Path, analyzer, emitter, parser, pkt, runner, FwlException,
-  verify_parity: bool,
+  verify_parity: bool, operands: bool = False,
 ) -> CaseOutcome:
   """Instrument, load and run one corpus case's policy."""
   try:
@@ -757,7 +913,7 @@ def _measure_one(
 
   c_source = emitter.emit(program)
   try:
-    inst = instrument(c_source)
+    inst = instrument(c_source, operands=operands)
   except InstrumentError as exc:
     return CaseOutcome(path, "instrument_failed", str(exc))
 
@@ -806,6 +962,9 @@ def _measure_one(
   return CaseOutcome(
     path, "measured", sites=inst.sites, counters=got.counters,
     parity_checked=verify_parity,
+    operand_sites=inst.operand_sites,
+    operand_base=inst.operand_base,
+    unprobeable=tuple(u.reason for u in inst.unprobeable),
   )
 
 

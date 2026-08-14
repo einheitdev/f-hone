@@ -25,6 +25,7 @@ from harness.strategies import (
   checksum_verify,
   conntrack_lifecycle,
   cross_family_nat,
+  ethertype,
   nat_conntrack,
   nat_edges,
   nat_lifecycle,
@@ -69,6 +70,7 @@ STRATEGIES = [
   pytest.param(truncation, id="truncation"),
   pytest.param(rate_limit_exhaustion, id="rate_limit_exhaustion"),
   pytest.param(nat_edges, id="nat_edges"),
+  pytest.param(ethertype, id="ethertype"),
 ]
 
 
@@ -783,4 +785,129 @@ def test_rate_limit_side_effect_family_asserts_counters():
     assert 0 in deltas and 1 in deltas, (
       f"{cand.name}: deltas {deltas} never cross the threshold, so a "
       "frozen bucket would satisfy them"
+    )
+
+
+# ---------------------------------------------------------------
+# ethertype — the arm that had never been taken, and the reason it
+# matters more than the rest of the branch-coverage backlog: stray
+# non-IP frames are the NORMAL traffic on the flat L2 network this
+# box is going into.
+# ---------------------------------------------------------------
+
+def test_ethertype_cases_are_actually_non_ip():
+  """The point of the strategy, checked against the built frame.
+
+  A candidate whose EtherType silently came out 0x0800 would take the
+  IP arm, pass every assertion for the wrong reason, and report the
+  gap as closed. Read the bytes, not the builder string.
+  """
+  ip_families = {0x0800, 0x86DD}
+  wrong = []
+  for cand in _candidates(ethertype, limit=400):
+    if "non-ip" not in cand.tags:
+      continue
+    doc = yaml.safe_load(cand.pkt_yaml)
+    builder = (doc.get("test_packet") or {}).get("builder")
+    packet = fwl_pkt.build_packet(fwl_pkt.parse_builder(builder))
+    resolved = packet.fields.get("ether_type")
+    if resolved in ip_families:
+      wrong.append((cand.name, hex(resolved or 0)))
+    # And the frame on the wire has to agree with the decoded value
+    # for an untagged frame; a mirror that drifted from the bytes is
+    # how both oracles end up confidently describing a frame nobody
+    # sent.
+    if "vlan" not in cand.tags:
+      on_wire = int.from_bytes(packet.raw[12:14], "big")
+      assert on_wire == resolved, (
+        f"{cand.name}: decoded ether_type {resolved:#06x} but the "
+        f"frame carries {on_wire:#06x}"
+      )
+  assert not wrong, f"these are IP frames, not non-IP: {wrong[:5]}"
+
+
+def test_ethertype_non_ip_cases_read_no_packet_field():
+  """The arm only exists in a program with NO referenced fields.
+
+  `_emit_parse_prelude` picks the short prelude on exactly that
+  condition. A policy that reads one field gets the full prelude and
+  a different set of branches, so the case would compile, pass, and
+  cover something else entirely.
+  """
+  from fwl import emitter as fwl_emitter
+  offenders = []
+  for cand in _candidates(ethertype, limit=400):
+    if "non-ip" not in cand.tags:
+      continue
+    doc = yaml.safe_load(cand.pkt_yaml)
+    program = fwl_analyzer.analyze(fwl_parser.parse(cand.fw_source))
+    zone = doc.get("ingress_zone")
+    if zone:
+      from fwl import runner as fwl_runner
+      program = fwl_runner._zone_program(program, zone)
+    if fwl_emitter._referenced_fields(program):
+      offenders.append(cand.name)
+  assert not offenders, (
+    "these policies read a packet field, so they get the FULL "
+    f"prelude and never reach the arm: {offenders[:5]}"
+  )
+
+
+def test_ethertype_has_an_ip_control_arm():
+  """Every non-IP case asserts allow against a default-drop policy.
+
+  A program that returned XDP_PASS for everything would satisfy all
+  of them. The control arm runs the same policy against a real IP
+  frame and requires the opposite answer — and it must cover BOTH
+  families, because the line that lets ARP past and the line that
+  must not let IPv6 past (473e815's is_v6_frame) are one apart.
+  """
+  cands = _candidates(ethertype, limit=400)
+  controls = [c for c in cands if "control" in c.tags]
+  assert controls, "no control arm: the assertions prove nothing"
+  drops = [c for c in controls if c.expected_action == "drop"]
+  assert drops, "no control case expects the default action to apply"
+  blob = " ".join(c.pkt_yaml for c in controls)
+  assert "tcp6(" in blob or "icmp6(" in blob, (
+    "no IPv6 control frame — the v6 half of the EtherType dispatch "
+    "is exactly where the rig found frames bypassing a default drop"
+  )
+
+
+def test_ethertype_asserts_counters_did_not_move():
+  """On a network delivering thousands of broadcast frames a second,
+  a counter that ticks for each of them destroys the evidence channel
+  the policy exists to provide."""
+  zero, positive = [], []
+  for cand in _candidates(ethertype, limit=400):
+    doc = yaml.safe_load(cand.pkt_yaml)
+    changes = (doc.get("expected") or {}).get("counter_changes") or {}
+    if not changes:
+      continue
+    if all(v == 0 for v in changes.values()):
+      zero.append(cand.name)
+    else:
+      positive.append(cand.name)
+  assert zero, "no case asserts that L2 noise moved no counter"
+  assert positive, (
+    "every counter assertion is zero, which a counter that never "
+    "increments would satisfy while proving nothing"
+  )
+
+
+def test_ethertype_covers_the_families_the_lan_emits():
+  """A named family missing here is a hole in the sweep, and the
+  names are the traffic the deployment network carries."""
+  tags = [set(c.tags) for c in _candidates(ethertype, limit=400)]
+  for needed in ("vlan", "qinq", "redirect", "nat", "counters"):
+    assert any(needed in t for t in tags), (
+      f"no ethertype case tagged {needed!r}"
+    )
+  blob = " ".join(
+    c.pkt_yaml for c in _candidates(ethertype, limit=400)
+  )
+  for ethertype_hex in ("0x0806", "0x88cc", "0x0026"):
+    assert ethertype_hex in blob, (
+      f"nothing generates EtherType {ethertype_hex} — ARP, LLDP and "
+      "STP are the three this network is guaranteed to deliver"
     )

@@ -41,10 +41,11 @@ from .soak.engine import StepResult as SoakStepResult
 from .soak.remote import RemoteHost
 from .soak.report import build_digest, mail_digest
 from .strategies import (
-  boundary_probing, conntrack_lifecycle, metamorphic, nat_conntrack,
-  nat_edges, nat_lifecycle, oracle_divergence, checksum_verify,
-  cross_family_nat, pipeline_equivalence, rate_limit_exhaustion,
-  rate_limit_lifecycle, truncation, zone_dispatch,
+  boundary_probing, conntrack_lifecycle, ethertype, metamorphic,
+  nat_conntrack, nat_edges, nat_lifecycle, oracle_divergence,
+  checksum_verify, cross_family_nat, pipeline_equivalence,
+  rate_limit_exhaustion, rate_limit_lifecycle, truncation,
+  zone_dispatch,
 )
 from .strategies.runner import run_strategy
 
@@ -86,6 +87,11 @@ _STRATEGIES = {
   "truncation": truncation.generate,
   "rate_limit_exhaustion": rate_limit_exhaustion.generate,
   "nat_edges": nat_edges.generate,
+  # The frames a flat L2 office network actually delivers. Branch
+  # coverage found `fwl_l3p != ETH_P_IP && fwl_l3p != ETH_P_IPV6`
+  # never taken across 90 programs — unreachable by the TEST language
+  # rather than by the program, because every builder emitted IP.
+  "ethertype": ethertype.generate,
 }
 
 
@@ -2190,9 +2196,16 @@ def _render_bundle_results(results) -> None:
   "--show", default=40, show_default=True,
   help="How many uncovered branches to print (0 = all).",
 )
+@click.option(
+  "--operands", is_flag=True,
+  help="Also resolve INSIDE each condition: which `&&`/`||` operand "
+       "never decided. The `if`-level view has saturated — everything "
+       "reachable there is covered — and a rule's conjunction counts "
+       "as one branch without this.",
+)
 def branch_coverage(
   corpus: tuple[Path, ...], fwl_src: Path, limit: int, no_parity: bool,
-  show: int,
+  show: int, operands: bool,
 ) -> None:
   """Which branches of the EMITTED program has the corpus never taken?
 
@@ -2248,12 +2261,73 @@ def branch_coverage(
 
   tally = branches.measure_corpus(
     roots, limit=limit, verify_parity=not no_parity,
-    progress=_progress,
+    operands=operands, progress=_progress,
   )
   _report_branch_coverage(tally, show)
+  if operands:
+    _report_operand_coverage(tally, show)
   # A sweep that measured nothing must not exit 0: an empty coverage
   # map and a fully covered one print similarly small.
   sys.exit(0 if tally.measured else 2)
+
+
+def _report_operand_coverage(tally, show: int) -> None:
+  """Print the operand-level view: which conjunct never decided."""
+  _console.print(
+    "\n[bold]operand level[/bold] — inside each condition, in "
+    "short-circuit order"
+  )
+  if tally.root_mismatches:
+    # The per-site control. Two evaluations of one predicate in one
+    # scope that disagree mean the probe changed the program, and a
+    # coverage map of a program the compiler did not emit is worse
+    # than no map at all.
+    _console.print(
+      f"[red bold]INSTRUMENT UNSOUND[/red bold]: "
+      f"{len(tally.root_mismatches)} condition(s) where the probe's "
+      "own root counters disagree with the `if` they sit in"
+    )
+    for line in tally.root_mismatches[:5]:
+      _console.print(f"    {line}", markup=False)
+    return
+  measured_ops = len(tally.operand_hits)
+  if not measured_ops:
+    _console.print(
+      "  no compound condition was probed. Either the corpus has no "
+      "multi-operand rule or every one was refused — see below."
+    )
+  if tally.unprobeable:
+    # Named and counted, never dropped. An operand nobody measured
+    # must not read as an operand nobody needs.
+    total = sum(tally.unprobeable.values())
+    _console.print(
+      f"  [yellow]{total}[/yellow] condition instance(s) NOT probed, "
+      "by reason:"
+    )
+    for reason, n in sorted(
+      tally.unprobeable.items(), key=lambda kv: -kv[1]
+    ):
+      _console.print(f"    {n:>7}  {reason}")
+  rows = tally.uncovered_operands()
+  _console.print(
+    f"  {measured_ops} distinct operand(s) probed; "
+    f"[bold]{len(rows)}[/bold] outcome(s) never taken"
+  )
+  if not rows:
+    return
+  _console.print(
+    "\n  [bold]progs  arm    operand[/bold]  (the conjunct, and the "
+    "condition it sits in)"
+  )
+  for key, arm, condition, programs in (
+    rows if not show else rows[:show]
+  ):
+    _console.print(
+      f"  {programs:>6}  {arm:<5}  {key}", markup=False
+    )
+    _console.print(f"          in: {condition[:150]}", markup=False)
+  if show and len(rows) > show:
+    _console.print(f"  [dim]... {len(rows) - show} more[/dim]")
 
 
 def _report_branch_coverage(tally, show: int) -> None:
