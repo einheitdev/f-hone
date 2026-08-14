@@ -244,6 +244,33 @@ def test_a_foreign_writer_is_still_refused(tmp_path):
   assert mine.unresolved() == [], "a retried refusal is not a loss"
 
 
+def test_a_conflict_without_a_doc_id_still_names_a_working_hash(tmp_path):
+  """The refusal must name the document it refused, not guess at it.
+
+  With no doc_id the id is minted from the title, so the refusing
+  writer is the only party that knows which file it was — and a
+  conflict message that cannot say what to pass next time sends the
+  agent back to a shell to compute one.
+  """
+  kb_root = _kb(tmp_path)
+  mine = TheoryLedger()
+  created = _call(kb_root, mine, title="same title", hypothesis="first")
+  doc_id, stale = created.split()[1], _BASE_HASH.search(created).group(1)
+  _call(
+    kb_root, TheoryLedger(), title="same title", hypothesis="theirs",
+    doc_id=doc_id,
+  )
+
+  out = _call(
+    kb_root, mine, title="same title", hypothesis="mine", base_hash=stale,
+  )
+  assert out.startswith("CONFLICT"), out
+  assert "document is gone" not in out
+  assert _BASE_HASH.search(out).group(1) == content_hash(
+    theory_path(kb_root, doc_id).read_text(encoding="utf-8")
+  )
+
+
 def test_a_full_hash_is_advertised(tmp_path):
   """What the tool hands out must be what the tool accepts back."""
   kb_root = _kb(tmp_path)

@@ -24,8 +24,7 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 from .index import KnowledgeIndex
 from .theories import (
   STATUSES, TheoryConflict, TheoryDraft, TheoryLedger, content_hash,
-  hash_matches, normalize_expected_hash, target_key, theory_path,
-  write_theory,
+  hash_matches, normalize_expected_hash, target_key, write_theory,
 )
 
 SERVER_NAME = "kb"
@@ -312,14 +311,19 @@ def apply_record_theory(
     # the document on disk is exactly what this hunt last wrote, and
     # retry. If it is anything else, another writer is real and the
     # refusal stands.
-    current = _current_hash(kb_root, requested_id)
-    mine = ledger.wrote(target) if ledger is not None else None
+    current = exc.current or None
+    conflicted_id = exc.doc_id or requested_id or ""
+    mine = (
+      ledger.wrote(target_key(conflicted_id, title))
+      if ledger is not None else None
+    )
     if current is not None and mine is not None and hash_matches(
       current, mine
     ):
       try:
         path, is_new = write_theory(
-          kb_root, draft, doc_id=requested_id, expected_hash=current,
+          kb_root, draft, doc_id=conflicted_id or requested_id,
+          expected_hash=current,
         )
       except (TheoryConflict, OSError, ValueError) as retry_exc:
         return refuse(f"CONFLICT: {retry_exc}")
@@ -375,14 +379,3 @@ def apply_record_theory(
     "DIFFERENT hypothesis, re-record it under a distinct title — the "
     "previous contents of this document are gone."
   )
-
-
-def _current_hash(kb_root: Path, doc_id: str | None) -> str | None:
-  """Digest of the theory on disk right now, or None if it is absent."""
-  if not doc_id:
-    return None
-  path = theory_path(kb_root, str(doc_id))
-  try:
-    return content_hash(path.read_text(encoding="utf-8"))
-  except OSError:
-    return None

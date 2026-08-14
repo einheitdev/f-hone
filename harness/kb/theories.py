@@ -76,7 +76,21 @@ class TheoryDraft:
 
 
 class TheoryConflict(RuntimeError):
-  """Raised when a theory changed under a compare-and-set write."""
+  """Raised when a theory changed under a compare-and-set write.
+
+  Carries the document it was about and the digest it actually has, so
+  the caller can answer with a base_hash that works instead of sending
+  the agent away to compute one. Both are read inside the lock that
+  refused the write, which is the only place they are certainly the
+  values the refusal was based on.
+  """
+
+  def __init__(
+    self, message: str, *, doc_id: str = "", current: str = ""
+  ) -> None:
+    super().__init__(message)
+    self.doc_id = doc_id
+    self.current = current
 
 
 # A base_hash the caller clearly does not have. The tool schema used to
@@ -253,7 +267,8 @@ def write_theory(
     ):
       raise TheoryConflict(
         f"{doc_id} changed since it was read — refusing to overwrite. "
-        "Re-read it and reapply your update."
+        "Re-read it and reapply your update.",
+        doc_id=doc_id, current=content_hash(existing),
       )
 
     # Preserve the original creation date when updating an existing
