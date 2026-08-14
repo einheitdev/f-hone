@@ -440,9 +440,76 @@ def _ip_control() -> Iterator[Candidate]:
     )
 
 
+def _v6_frame_is_ip() -> Iterator[Candidate]:
+  """A v6 frame with no readable L3 must still reach the default.
+
+  `is_v6_frame` is set from the EtherType BEFORE the 40-byte bounds
+  check, and the emitted gate is `!v4_ok && !v6_ok && !is_v6_frame` —
+  so a v6 frame whose header did not parse is NOT non-IP and does not
+  early out. It falls through to `default drop`, which is what `f`
+  473e815 changed after the rig measured 100/100 IPv6 frames sailing
+  through one.
+
+  The interpreter's mirror omitted that conjunct. Measured as root on
+  deb-02: interpreter PASS, bpf DROP, on both routes below. Found by a
+  hunt reading `_non_ip_early_out` the day the `eth()` builder made
+  the second route buildable
+  (`finding/2026-08-14-interpreter-early-out-ignores-is_v6_frame-
+  truncated-v6-bypass`).
+
+  Two routes on purpose. Truncation strips the L3 keys via
+  `_strip_truncated_fields`; `eth(ethertype=0x86dd)` never has them.
+  A future change that fixes one and not the other still fails here.
+  """
+  src, dst = "2001:db8::1", "2001:db8::2"
+  fw = (
+    f"@xdp(eth0)\nallow if pkt.src_ip6 in {src}/128\ndefault drop\n"
+  )
+  note = (
+    "is_v6_frame is set from the EtherType, before the 40-byte bounds "
+    "check, so this frame is NOT non-IP: the prelude does not early "
+    "out and the `default drop` applies.\n"
+    "The neighbouring non-IP cases in this strategy assert the "
+    "opposite for the same policy shape. One line of the emitted gate "
+    "separates them."
+  )
+  # No payload at all: the EtherType says IPv6 and nothing follows.
+  yield _pkt(
+    "bare v6 ethertype frame reaches the default drop",
+    fw, "eth(ethertype=0x86dd, payload_len=0)", "drop",
+    note=note,
+    tags=["ethertype", "l2", "ipv6", "is_v6_frame", "negative"],
+  )
+  # `_pkt` has no `truncate_to`, so the truncated route is rendered
+  # here. Kept separate rather than widening `_pkt`: every other
+  # family in this strategy builds a WHOLE frame, and an optional
+  # truncate_to defaulting to None is exactly the kind of parameter
+  # that gets forgotten on the one family that needs it.
+  for n in (14, 20, 34, 40, 53):
+    name = f"v6 frame truncated to {n} bytes reaches the default drop"
+    lines = [
+      f'name: "{name}"\n', "source_fw: |\n",
+      *(f"  {ln}\n" for ln in fw.splitlines()),
+      *(f"# {ln}\n" for ln in (
+        f"{n} bytes: the 40-byte IPv6 header needs 54, so v6_ok stays "
+        "0 and every L3 key is stripped." + "\n" + note
+      ).splitlines()),
+      "test_packet:\n",
+      f'  builder: tcp6(src_ip="{src}", dst_ip="{dst}", dst_port=80)\n',
+      f"  truncate_to: {n}\n",
+      "expected:\n  compiles: true\n  bpf_action: drop\n",
+    ]
+    yield Candidate(
+      name=slug(name), fw_source=fw, pkt_yaml="".join(lines),
+      expected_action="drop", rationale=name,
+      tags=["ethertype", "truncation", "ipv6", "is_v6_frame",
+            "negative"],
+    )
+
+
 FAMILIES = (
   _plain, _tagged, _stacked, _counters, _redirect, _nat_bare,
-  _ip_control,
+  _ip_control, _v6_frame_is_ip,
 )
 
 
