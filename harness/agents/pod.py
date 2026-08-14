@@ -45,6 +45,8 @@ try:
     ClaudeAgentOptions,
     ResultMessage,
     TextBlock,
+    ToolResultBlock,
+    UserMessage,
     query,
   )
 except ImportError as exc:
@@ -199,6 +201,18 @@ class HuntResult:
   # said 18. A tool-call count is not evidence that anything was
   # written down.
   theory_docs_written: int = 0
+  # Calls that left a REVISION on disk, verified by reading the file
+  # back. This is the number to compare against the call count:
+  # documents-vs-calls cannot be equal even in a perfect hunt, because
+  # the workflow records a theory open and then closes it — two calls,
+  # one document. A red line that a correct hunt can never clear is
+  # the same defect as a green one that means nothing.
+  theory_writes_persisted: int = 0
+  # Refused calls with no later successful write of the same theory:
+  # content the agent believes it recorded and the kb does not have.
+  # Each entry is (theory, reason). A refusal the agent noticed and
+  # retried is not a loss and is not listed here.
+  theory_losses: list[tuple[str, str]] = field(default_factory=list)
 
   @property
   def kb_calls(self) -> dict[str, int]:
@@ -441,8 +455,13 @@ async def hunt(
   # and record theories at any point in the investigation, which is what
   # makes successive hunts compound instead of restarting.
   from ..kb.server import SERVER_NAME, build_server, tool_names
+  from ..kb.theories import TheoryLedger
 
-  kb_server = build_server(kb_root)
+  # Per-hunt record of what each record_theory call persisted. It also
+  # lets the writer tell a conflict caused by this hunt's own earlier
+  # write (retry it) from one caused by another hunt (refuse it).
+  ledger = TheoryLedger()
+  kb_server = build_server(kb_root, ledger=ledger)
   options = ClaudeAgentOptions(
     system_prompt=full_system,
     model=model,
@@ -484,30 +503,19 @@ async def hunt(
 
   result = HuntResult(context_items=len(prior_items))
   before = _theory_fingerprints(kb_root)
+  # record_theory calls the MCP layer rejected before the tool ran.
+  # Its schema validation happens outside this process's kb code, so
+  # the ledger never sees these — and they were the majority of the
+  # loss: a `{name: type}` tool schema marks EVERY parameter required,
+  # so an omitted `surface` was answered with a validation error and
+  # counted as a call that wrote nothing. Attribute them to the theory
+  # they named, so a rejection the agent retried is not read as a
+  # loss.
+  pending: dict[str, str] = {}
   print(f"[hunt] claude CLI stderr -> {stderr_log_path}")
   try:
     async for msg in query(prompt=user_prompt, options=options):
-      if isinstance(msg, AssistantMessage):
-        result.turns += 1
-        for block in msg.content:
-          if isinstance(block, TextBlock):
-            text = block.text.strip()
-            if text:
-              preview = text if len(text) < 800 else text[:800] + "..."
-              print(f"\n[turn {result.turns}]\n{preview}\n")
-            continue
-          # Tool calls, not just prose. A hunt that works silently —
-          # 29 Bash calls and no commentary — printed NOTHING under the
-          # text-only version, so an operator watching a live run could
-          # not tell it apart from a hang. The kb tool calls are also
-          # the only visible evidence that the memory loop is engaged.
-          name = getattr(block, "name", None)
-          if name:
-            result.tool_calls[name] = result.tool_calls.get(name, 0) + 1
-            print(f"[turn {result.turns}] -> {name}")
-      elif isinstance(msg, ResultMessage):
-        if msg.total_cost_usd is not None:
-          result.total_cost_usd = msg.total_cost_usd
+      absorb_message(msg, result, ledger, pending)
   except Exception as exc:  # noqa: BLE001 — see below
     # Exhausting the turn budget is how a budgeted hunt is SUPPOSED to
     # end, but the SDK surfaces it as an exception. Left unhandled it
@@ -537,7 +545,87 @@ async def hunt(
   result.theory_docs_written = sum(
     1 for name, stamp in after.items() if before.get(name) != stamp
   )
+  result.theory_writes_persisted = ledger.persisted
+  result.theory_losses = [
+    (rec.target or "(unnamed)", rec.detail) for rec in ledger.unresolved()
+  ]
+  # The fingerprint sweep is the control on the ledger, and it stays
+  # that way round deliberately: the ledger is code counting its own
+  # writes, the fingerprints are the filesystem. If the ledger claims
+  # writes that left no document, believe the disk and say so.
+  if result.theory_writes_persisted and not result.theory_docs_written:
+    result.theory_losses.append((
+      "(all)",
+      f"the writer reported {result.theory_writes_persisted} persisted "
+      "write(s) but no theory document on disk changed",
+    ))
   return result
+
+
+def absorb_message(msg, result: HuntResult, ledger, pending: dict) -> None:
+  """Fold one SDK message into the running hunt result.
+
+  Split out of the stream loop so the accounting can be tested without
+  launching an agent. The part worth testing is the refusal path: a
+  `record_theory` call the MCP layer rejects never reaches the kb
+  code, so the only place it is visible is here, as an error tool
+  result. That is precisely the failure that went unattributed — 10 of
+  19 calls in one hunt — and a test that needs a real Claude session
+  to exercise it is a test nobody runs.
+
+  Args:
+    msg: One message from the SDK stream.
+    result: Accumulator to update in place.
+    ledger: `TheoryLedger` recording what each record_theory call did.
+    pending: tool_use_id -> theory, for calls awaiting their result.
+  """
+  from ..kb.server import SERVER_NAME
+  from ..kb.theories import target_key
+
+  if isinstance(msg, UserMessage):
+    for block in (msg.content if isinstance(msg.content, list) else []):
+      if not isinstance(block, ToolResultBlock):
+        continue
+      target = pending.pop(block.tool_use_id, None)
+      if target is None or not block.is_error:
+        continue
+      ledger.note_refusal(target, _result_text(block.content))
+    return
+  if isinstance(msg, AssistantMessage):
+    result.turns += 1
+    for block in msg.content:
+      if isinstance(block, TextBlock):
+        text = block.text.strip()
+        if text:
+          preview = text if len(text) < 800 else text[:800] + "..."
+          print(f"\n[turn {result.turns}]\n{preview}\n")
+        continue
+      # Tool calls, not just prose. A hunt that works silently —
+      # 29 Bash calls and no commentary — printed NOTHING under the
+      # text-only version, so an operator watching a live run could
+      # not tell it apart from a hang. The kb tool calls are also
+      # the only visible evidence that the memory loop is engaged.
+      name = getattr(block, "name", None)
+      if name:
+        result.tool_calls[name] = result.tool_calls.get(name, 0) + 1
+        print(f"[turn {result.turns}] -> {name}")
+      if name == f"mcp__{SERVER_NAME}__record_theory":
+        args = getattr(block, "input", None) or {}
+        pending[getattr(block, "id", "")] = target_key(
+          args.get("doc_id"), args.get("title")
+        )
+    return
+  if isinstance(msg, ResultMessage) and msg.total_cost_usd is not None:
+    result.total_cost_usd = msg.total_cost_usd
+
+
+def _result_text(content) -> str:
+  """One line out of an MCP tool result, for the refusal ledger."""
+  if isinstance(content, list):
+    content = " ".join(
+      str(part.get("text", "")) for part in content if isinstance(part, dict)
+    )
+  return str(content or "refused").strip().split("\n", 1)[0][:160]
 
 
 def _theory_fingerprints(kb_root: Path) -> dict[str, tuple]:

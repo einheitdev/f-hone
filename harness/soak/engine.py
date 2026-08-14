@@ -1325,20 +1325,32 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
       f"cost=${result.total_cost_usd:.4f} "
       f"prior_context={result.context_items}"
     )
-    # A record_theory CALL is not a recorded theory: `write_theory`
-    # compare-and-sets, so an invented base_hash gets a CONFLICT and
-    # persists nothing. Counting calls made a hunt that wrote nothing
-    # read exactly like one that wrote 18 documents.
+    # A record_theory CALL is not a recorded theory: a call refused by
+    # the tool schema, or by a compare-and-set, persists nothing.
+    # Counting calls made a hunt that wrote nothing read exactly like
+    # one that wrote 18 documents.
+    #
+    # The comparison is writes against calls, NOT documents against
+    # calls: the workflow records a theory open and then closes it, so
+    # two calls legitimately touch one document and a documents-vs-calls
+    # test can never come up equal. What fails the step is a refusal
+    # the agent never retried — a theory it believes it recorded that
+    # the knowledge base does not have.
     calls = result.kb_calls.get("record_theory")
-    written = result.theory_docs_written
     if calls:
-      detail += f" theories={written}/{calls} persisted"
-      if written != calls:
+      detail += (
+        f" theories={result.theory_writes_persisted}/{calls} written"
+        f" ({result.theory_docs_written} doc(s))"
+      )
+      if result.theory_losses:
+        lost = "; ".join(
+          f"{target}: {reason}" for target, reason in result.theory_losses
+        )
         return StepResult(
           name="hunt", status="failed",
           detail=(
-            f"{detail} — {calls - written} record_theory call(s) "
-            "persisted nothing"
+            f"{detail} — {len(result.theory_losses)} theory(ies) LOST, "
+            f"refused and never retried: {lost}"
           ),
         )
     return StepResult(name="hunt", status="ok", detail=detail)

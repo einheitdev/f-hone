@@ -79,9 +79,62 @@ class TheoryConflict(RuntimeError):
   """Raised when a theory changed under a compare-and-set write."""
 
 
+# A base_hash the caller clearly does not have. The tool schema used to
+# demand `base_hash` on EVERY call, including the first, so an agent
+# creating a theory had to invent something and wrote "n/a" — which then
+# failed the compare-and-set and lost the write. The schema is fixed, but
+# a model that fills every field it is shown is not a bug worth losing a
+# theory over, so these are read as "no expectation" rather than as an
+# expectation that can never hold.
+_ABSENT_HASHES = frozenset({
+  "", "-", "n/a", "na", "none", "null", "unknown", "new", "nil",
+})
+
+_HEX = re.compile(r"^[0-9a-f]+$")
+
+# Shortest prefix accepted as a base_hash. 16 hex digits is 64 bits;
+# a collision inside one knowledge base is not a real hazard, and the
+# alternative — exact equality against a 64-char digest the caller was
+# only ever SHOWN 16 characters of — refuses every honest update.
+_MIN_HASH_PREFIX = 16
+
+
 def content_hash(text: str) -> str:
   """Stable digest of a theory document's bytes."""
   return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def normalize_expected_hash(raw: str | None) -> str | None:
+  """Read a caller-supplied base_hash, or None if it states nothing.
+
+  Returns None for a missing value and for the placeholder strings a
+  model reaches for when a schema forces it to fill a field it has no
+  value for. Anything else is passed through lowercased and stripped.
+  """
+  if raw is None:
+    return None
+  value = str(raw).strip().lower()
+  if value in _ABSENT_HASHES:
+    return None
+  return value
+
+
+def hash_matches(actual: str, expected: str) -> bool:
+  """Whether a caller's base_hash identifies the document on disk.
+
+  A PREFIX counts. `record_theory` reports `base_hash=<first 16 hex>`
+  in its response and the agent, quite reasonably, passes back what it
+  was given; comparing that for equality against the full digest made
+  every second write on a theory a CONFLICT — a compare-and-set
+  refusing a write that conflicted with nobody. The responses now
+  carry the full digest, and a prefix of one is still honoured
+  because the truncated form was advertised for months.
+  """
+  if actual == expected:
+    return True
+  if len(expected) < _MIN_HASH_PREFIX or not _HEX.match(expected):
+    return False
+  return actual.startswith(expected)
 
 
 @contextlib.contextmanager
@@ -163,7 +216,11 @@ def write_theory(
     expected_hash: When given, the write only proceeds if the document
       on disk still hashes to this — a compare-and-set. Two hunts
       updating one theory would otherwise silently lose one update,
-      and neither would be told.
+      and neither would be told. A prefix of the digest is accepted
+      (see `hash_matches`), placeholder values are read as "not
+      given" (see `normalize_expected_hash`), and it is ignored when
+      the document does not exist: there is nothing there to lose, so
+      refusing would drop the write to protect nobody.
 
   Raises:
     ValueError: If `draft.status` is not one of STATUSES.
@@ -180,12 +237,20 @@ def write_theory(
   path = theory_path(kb_root, doc_id)
   path.parent.mkdir(parents=True, exist_ok=True)
 
+  expected_hash = normalize_expected_hash(expected_hash)
   with _locked(path):
     is_new = not path.exists()
     existing = ""
     if not is_new:
       existing = path.read_text(encoding="utf-8")
-    if expected_hash is not None and content_hash(existing) != expected_hash:
+    # A compare-and-set against a document that is not there guards
+    # nothing: no update can be lost, because there is no update on
+    # disk. Refusing here is how a hunt lost a theory it had never
+    # managed to create in the first place.
+    if (
+      expected_hash is not None and not is_new
+      and not hash_matches(content_hash(existing), expected_hash)
+    ):
       raise TheoryConflict(
         f"{doc_id} changed since it was read — refusing to overwrite. "
         "Re-read it and reapply your update."
@@ -214,3 +279,91 @@ def write_theory(
       outcome=draft.outcome,
     ))
   return path, is_new
+
+
+def target_key(doc_id: str | None, title: str | None) -> str:
+  """Which theory a `record_theory` call was aiming at.
+
+  Two calls hit the same theory when they name the same doc_id, or —
+  before one exists — when their titles mint the same slug. Used to
+  decide whether a refused call was later retried successfully or
+  whether its content is simply gone.
+  """
+  if doc_id:
+    return str(doc_id).strip().split("/", 1)[-1]
+  if title:
+    return slugify(str(title))
+  return ""
+
+
+@dataclass(frozen=True)
+class TheoryWriteRecord:
+  """One `record_theory` call and what it left on disk."""
+
+  target: str
+  persisted: bool
+  detail: str
+
+
+class TheoryLedger:
+  """What every `record_theory` call in one hunt actually persisted.
+
+  A call count is not evidence that anything was written down, and the
+  first instrument built for that compared calls against the number of
+  DISTINCT documents on disk — which the documented workflow (record
+  open, then record the outcome) guarantees will differ even when
+  nothing was lost. This counts calls against calls: every call either
+  persisted a revision, or was refused and is named.
+
+  A refusal the agent retried successfully is not a loss. `unresolved`
+  is the number that matters: refused calls with no later successful
+  write to the same theory. That is content the hunt believes it
+  recorded and the knowledge base does not have.
+  """
+
+  def __init__(self) -> None:
+    self.records: list[TheoryWriteRecord] = []
+    self._written: dict[str, str] = {}
+
+  def note_persist(self, target: str, digest: str) -> None:
+    """Record a write verified present on disk."""
+    self.records.append(TheoryWriteRecord(target, True, "persisted"))
+    if target:
+      self._written[target] = digest
+
+  def note_refusal(self, target: str, detail: str) -> None:
+    """Record a call that persisted nothing, and why."""
+    self.records.append(TheoryWriteRecord(target, False, detail))
+
+  def wrote(self, target: str) -> str | None:
+    """Digest this hunt last wrote for `target`, if any.
+
+    Lets a conflict be attributed: if the document on disk is exactly
+    what this hunt wrote a moment ago, the "other writer" is itself,
+    and re-reading and retrying loses nobody's update.
+    """
+    return self._written.get(target)
+
+  @property
+  def calls(self) -> int:
+    """Calls that reached the writer."""
+    return len(self.records)
+
+  @property
+  def persisted(self) -> int:
+    """Calls that left a revision on disk."""
+    return sum(1 for r in self.records if r.persisted)
+
+  def unresolved(self) -> list[TheoryWriteRecord]:
+    """Refusals never followed by a successful write of that theory."""
+    out = []
+    for i, rec in enumerate(self.records):
+      if rec.persisted:
+        continue
+      later = any(
+        r.persisted and r.target == rec.target and rec.target
+        for r in self.records[i + 1:]
+      )
+      if not later:
+        out.append(rec)
+    return out

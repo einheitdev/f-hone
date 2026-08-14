@@ -23,10 +23,37 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from .index import KnowledgeIndex
 from .theories import (
-  STATUSES, TheoryConflict, TheoryDraft, content_hash, write_theory,
+  STATUSES, TheoryConflict, TheoryDraft, TheoryLedger, content_hash,
+  hash_matches, normalize_expected_hash, target_key, theory_path,
+  write_theory,
 )
 
 SERVER_NAME = "kb"
+
+
+def _schema(
+  properties: dict[str, dict[str, Any]], required: list[str]
+) -> dict[str, Any]:
+  """A JSON Schema for a tool's arguments, with a real `required` list.
+
+  The SDK accepts either a `{name: type}` mapping or a full JSON
+  Schema, and the mapping form is a trap: `create_sdk_mcp_server`
+  builds it into `{"required": list(properties.keys())}` — EVERY
+  parameter mandatory, including the ones the tool's own description
+  calls optional. `record_theory` has eleven, so a model that omitted
+  one — `surface`, say — was refused by the MCP layer before the tool
+  ran at all. Measured on the 2026-08-14 22:33 hunt: 10 of 19
+  `record_theory` calls died there, all of them 'X is a required
+  property', and the harness counted them as calls that persisted
+  nothing.
+
+  So the schemas here are written out longhand. `required` is the
+  short list it was always meant to be, and the descriptions are the
+  ones the model reads when deciding what to send.
+  """
+  return {
+    "type": "object", "properties": properties, "required": required,
+  }
 
 
 def _text(body: str) -> dict[str, Any]:
@@ -34,11 +61,16 @@ def _text(body: str) -> dict[str, Any]:
   return {"content": [{"type": "text", "text": body}]}
 
 
-def build_server(kb_root: Path):
+def build_server(kb_root: Path, *, ledger: TheoryLedger | None = None):
   """Create the kb MCP server bound to one knowledge base.
 
   Args:
     kb_root: Knowledge-base root directory.
+    ledger: Optional per-hunt record of what each `record_theory` call
+      persisted. The hunt passes one so it can report writes against
+      calls instead of documents against calls, and so a conflict
+      caused by this hunt's own earlier write can be told apart from
+      one caused by another hunt.
 
   Returns:
     An McpSdkServerConfig ready to pass in `ClaudeAgentOptions.mcp_servers`.
@@ -56,7 +88,20 @@ def build_server(kb_root: Path):
     "already been investigated, and whenever you want prior work on a "
     "surface. Optional kind: finding|miss|pattern|theory. Optional status: "
     "e.g. open, fixed, confirmed, refuted.",
-    {"query": str, "kind": str, "status": str, "limit": int},
+    _schema({
+      "query": {"type": "string", "description": "Search terms."},
+      "kind": {
+        "type": "string",
+        "description": "finding|miss|pattern|theory. Optional.",
+      },
+      "status": {
+        "type": "string",
+        "description": "Filter by status, e.g. open. Optional.",
+      },
+      "limit": {
+        "type": "integer", "description": "Max hits (default 10)."
+      },
+    }, ["query"]),
   )
   async def search(args: dict[str, Any]) -> dict[str, Any]:
     hits = index.search(
@@ -82,7 +127,12 @@ def build_server(kb_root: Path):
     "read",
     "Read one knowledge-base document in full, by its id (as returned by "
     "kb search) or its filename stem.",
-    {"doc_id": str},
+    _schema({
+      "doc_id": {
+        "type": "string",
+        "description": "Document id or filename stem.",
+      },
+    }, ["doc_id"]),
   )
   async def read(args: dict[str, Any]) -> dict[str, Any]:
     doc = index.get(str(args.get("doc_id", "")))
@@ -98,7 +148,15 @@ def build_server(kb_root: Path):
     "hypotheses a previous hunt left unfinished — continuing one of those "
     "is usually more valuable than inventing a fresh hypothesis. "
     "status=refuted shows ideas already ruled out; do not re-test them.",
-    {"status": str, "limit": int},
+    _schema({
+      "status": {
+        "type": "string",
+        "description": "open|confirmed|refuted. Optional; all if unset.",
+      },
+      "limit": {
+        "type": "integer", "description": "Max theories (default 20)."
+      },
+    }, []),
   )
   async def theories(args: dict[str, Any]) -> dict[str, Any]:
     status = args.get("status") or None
@@ -119,15 +177,59 @@ def build_server(kb_root: Path):
     "theory BEFORE testing it (status=open), then call again with the same "
     "doc_id and status=confirmed or refuted once you have evidence. A "
     "refuted theory is a real result — it stops the next hunt wasting its "
-    "budget on the same idea.",
-    {
-      "title": str, "hypothesis": str, "surface": str, "rationale": str,
-      "falsification": str, "outcome": str, "status": str, "doc_id": str,
-      "tests": str, "evidence": str, "base_hash": str,
-    },
+    "budget on the same idea. Only title and hypothesis are required.",
+    _schema({
+      "title": {
+        "type": "string",
+        "description": "One-line name for the hypothesis. Required.",
+      },
+      "hypothesis": {
+        "type": "string",
+        "description": "The claim, in one or two sentences. Required.",
+      },
+      "surface": {
+        "type": "string",
+        "description": "Area under test, e.g. conntrack, nat, vlan.",
+      },
+      "rationale": {
+        "type": "string", "description": "Why it is plausible."
+      },
+      "falsification": {
+        "type": "string", "description": "How you intend to falsify it."
+      },
+      "outcome": {
+        "type": "string",
+        "description": "What the test showed. Leave unset while open.",
+      },
+      "status": {
+        "type": "string", "enum": list(STATUSES),
+        "description": "open (default), confirmed or refuted.",
+      },
+      "doc_id": {
+        "type": "string",
+        "description": (
+          "Existing theory to update, as returned by a previous call. "
+          "Omit to mint a new one."
+        ),
+      },
+      "tests": {
+        "type": "string", "description": "Comma-separated case paths."
+      },
+      "evidence": {
+        "type": "string", "description": "Comma-separated evidence refs."
+      },
+      "base_hash": {
+        "type": "string",
+        "description": (
+          "The base_hash a previous call returned for this doc_id. "
+          "Optional: it only asks to be told if somebody else changed "
+          "the theory in the meantime. Omit it if you do not have one."
+        ),
+      },
+    }, ["title", "hypothesis"]),
   )
   async def record_theory(args: dict[str, Any]) -> dict[str, Any]:
-    return apply_record_theory(kb_root, args, index=index)
+    return apply_record_theory(kb_root, args, index=index, ledger=ledger)
 
   return create_sdk_mcp_server(
     name=SERVER_NAME,
@@ -150,7 +252,8 @@ def tool_names(server_key: str = SERVER_NAME) -> list[str]:
 
 
 def apply_record_theory(
-  kb_root: Path, args: dict[str, Any], *, index=None
+  kb_root: Path, args: dict[str, Any], *, index=None,
+  ledger: TheoryLedger | None = None,
 ) -> dict[str, Any]:
   """Validate and persist one theory; return the MCP tool result.
 
@@ -160,15 +263,23 @@ def apply_record_theory(
   logic (which response the agent gets back) is exactly the part that
   needs to stay covered.
   """
+  target = target_key(args.get("doc_id"), args.get("title"))
+
+  def refuse(body: str) -> dict[str, Any]:
+    """Answer the agent AND record that nothing was persisted."""
+    if ledger is not None:
+      ledger.note_refusal(target, body.split("\n", 1)[0][:160])
+    return _text(body)
+
   status = str(args.get("status") or "open")
   if status not in STATUSES:
-    return _text(
+    return refuse(
       f"status must be one of {', '.join(STATUSES)} (got {status!r})"
     )
   title = str(args.get("title") or "").strip()
   hypothesis = str(args.get("hypothesis") or "").strip()
   if not title or not hypothesis:
-    return _text("Both title and hypothesis are required.")
+    return refuse("Both title and hypothesis are required.")
 
   def _csv(key: str) -> tuple[str, ...]:
     raw = str(args.get(key) or "").strip()
@@ -186,19 +297,47 @@ def apply_record_theory(
     evidence=_csv("evidence"),
   )
   requested_id = args.get("doc_id") or None
+  expected = normalize_expected_hash(args.get("base_hash"))
+  note = ""
   try:
     path, is_new = write_theory(
-      kb_root, draft, doc_id=requested_id,
-      expected_hash=(args.get("base_hash") or None),
+      kb_root, draft, doc_id=requested_id, expected_hash=expected,
     )
   except TheoryConflict as exc:
-    return _text(
-      f"CONFLICT: {exc} Another hunt updated this theory while you "
-      "were working. Read it again, merge your finding into what is "
-      "there now, and record it with the new base_hash."
-    )
+    # A conflict with WHOM? Within one hunt the agent is the only
+    # writer, so the usual answer is "with its own previous write" —
+    # it is holding a base_hash from two updates ago. Refusing that
+    # protects nobody and drops the write, which is how a hunt loses
+    # the outcome of a theory it had already opened. Re-read, confirm
+    # the document on disk is exactly what this hunt last wrote, and
+    # retry. If it is anything else, another writer is real and the
+    # refusal stands.
+    current = _current_hash(kb_root, requested_id)
+    mine = ledger.wrote(target) if ledger is not None else None
+    if current is not None and mine is not None and hash_matches(
+      current, mine
+    ):
+      try:
+        path, is_new = write_theory(
+          kb_root, draft, doc_id=requested_id, expected_hash=current,
+        )
+      except (TheoryConflict, OSError, ValueError) as retry_exc:
+        return refuse(f"CONFLICT: {retry_exc}")
+      note = (
+        " (your base_hash was stale — it named an earlier revision "
+        "this same hunt wrote, so the update was re-applied to the "
+        "current document rather than dropped)"
+      )
+    else:
+      return refuse(
+        f"CONFLICT: {exc} The document on disk is not the revision "
+        "your base_hash names, and it was not written by this hunt. "
+        "Read it again, merge your finding into what is there now, "
+        "and record it with base_hash="
+        f"{current or '(document is gone)'}. Nothing was written."
+      )
   except (OSError, ValueError) as exc:
-    return _text(f"Could not write theory: {exc}")
+    return refuse(f"Could not write theory: {exc}")
 
   # Make it findable immediately, without rebuilding the whole index.
   if index is not None:
@@ -208,17 +347,23 @@ def apply_record_theory(
       index.docs = [d for d in index.docs if d.path != path] + [fresh]
 
   doc_id = f"theory/{path.stem}"
+  # Read the document BACK and hash what is on disk. The digest handed
+  # to the agent is then a fact about the filesystem, and the ledger's
+  # "persisted" count is too — not a claim by the code that just tried
+  # to write.
   digest = content_hash(path.read_text(encoding="utf-8"))
+  if ledger is not None:
+    ledger.note_persist(target_key(doc_id, title), digest)
   if is_new:
     return _text(
-      f"Created {doc_id} (status={status}, base_hash={digest[:16]}). "
+      f"Created {doc_id} (status={status}, base_hash={digest}){note}. "
       "Pass this doc_id to record_theory again when you have "
       "evidence, so the outcome lands on this theory instead of "
       "creating a second one."
     )
   if requested_id:
     return _text(
-      f"Updated {doc_id} (status={status}, base_hash={digest[:16]})."
+      f"Updated {doc_id} (status={status}, base_hash={digest}){note}."
     )
   # No doc_id given, yet a document was already there: the minted id
   # collided with an existing theory and its contents have just been
@@ -230,3 +375,14 @@ def apply_record_theory(
     "DIFFERENT hypothesis, re-record it under a distinct title — the "
     "previous contents of this document are gone."
   )
+
+
+def _current_hash(kb_root: Path, doc_id: str | None) -> str | None:
+  """Digest of the theory on disk right now, or None if it is absent."""
+  if not doc_id:
+    return None
+  path = theory_path(kb_root, str(doc_id))
+  try:
+    return content_hash(path.read_text(encoding="utf-8"))
+  except OSError:
+    return None
