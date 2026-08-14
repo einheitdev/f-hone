@@ -352,20 +352,57 @@ def _timed(name: str, fn) -> StepResult:
 
 
 def _step_regress(cfg: SoakConfig) -> StepResult:
-  """Run the knowledge-base corpus."""
+  """Run the knowledge-base corpus, honouring its KNOWN_RED file.
+
+  A knowledge-base corpus is not a passing test suite — it is the
+  evidence store, and the reproducer for an open finding has to keep
+  failing until the finding is fixed. This step used to count those as
+  failures, so it went red EVERY cycle for a reason nobody needed to
+  act on. A step that is permanently red carries no information: the
+  operator learns to skip it, and the first real regression hides
+  behind the declared ones. That is the same defect as a permanently
+  green step, and it is harder to notice because it looks like rigour.
+
+  So the declared cases are excluded from the verdict and reported by
+  count, exactly as `run_selftest` does — and a declared case that
+  STARTS PASSING fails the step as stale, because a cured bug whose
+  entry stays behind excuses the next real failure of that case.
+  """
   def go() -> StepResult:
+    from ..selftest.engine import load_known_red
+
     corpus = cfg.kb / "corpus"
     if not corpus.exists():
       return StepResult(
         name="regress", status="skipped", detail=f"no corpus at {corpus}"
       )
     verdict = run_corpus(cfg.fwl_bin, corpus, timeout=1800.0)
-    failed = [c for c in verdict.cases if not c.passed]
-    return StepResult(
-      name="regress",
-      status="ok" if not failed else "failed",
-      detail=f"{len(verdict.cases) - len(failed)}/{len(verdict.cases)} passed",
+    declared = load_known_red([corpus])
+    ran = {c.pkt_file for c in verdict.cases}
+    red = {c.pkt_file for c in verdict.cases if not c.passed}
+    unexplained = sorted(red - declared)
+    stale = sorted((declared & ran) - red)
+    total = len(verdict.cases)
+    detail = (
+      f"{total - len(red)}/{total} passed; "
+      f"{len(red & declared)} red by declaration"
     )
+    if stale:
+      return StepResult(
+        name="regress", status="failed",
+        detail=(
+          f"{detail} — STALE DECLARATION: {', '.join(stale[:4])} now "
+          "pass. Confirm the finding is really fixed (and not that two "
+          "oracles began agreeing wrongly), then drop the KNOWN_RED "
+          "entry; leaving it excuses the next real failure."
+        ),
+      )
+    if unexplained:
+      return StepResult(
+        name="regress", status="failed",
+        detail=f"{detail} — UNEXPLAINED: {', '.join(unexplained[:4])}",
+      )
+    return StepResult(name="regress", status="ok", detail=detail)
   return _timed("regress", go)
 
 

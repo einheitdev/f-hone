@@ -373,3 +373,68 @@ def test_a_failed_preflight_is_streamed_before_the_abort(
   assert report.aborted
   assert [s.name for s in seen] == ["preflight"]
   assert seen[0].status == "failed"
+
+
+# --- regress honours the corpus's own KNOWN_RED declarations ---------
+
+class _Case:
+  def __init__(self, name, passed):
+    self.pkt_file = name
+    self.passed = passed
+
+
+class _Verdict:
+  def __init__(self, cases):
+    self.cases = cases
+
+
+def _regress_cfg(tmp_path, known_red: str, cases):
+  cfg = _cfg(tmp_path)
+  corpus = cfg.kb / "corpus"
+  corpus.mkdir(parents=True)
+  (corpus / "KNOWN_RED").write_text(known_red, encoding="utf-8")
+  return cfg, _Verdict(cases)
+
+
+def test_regress_does_not_go_red_for_declared_reproducers(
+  tmp_path, monkeypatch
+):
+  """A step that is red every cycle for a known reason teaches the
+  operator to skip it, and the first real regression hides behind the
+  declared ones."""
+  cfg, verdict = _regress_cfg(
+    tmp_path, "# open finding\nopen_bug.pkt\n",
+    [_Case("ok.pkt", True), _Case("open_bug.pkt", False)],
+  )
+  monkeypatch.setattr(engine, "run_corpus", lambda *a, **k: verdict)
+  step = engine._step_regress(cfg)
+  assert step.status == "ok"
+  assert "1 red by declaration" in step.detail
+
+
+def test_regress_still_fails_on_an_undeclared_failure(
+  tmp_path, monkeypatch
+):
+  cfg, verdict = _regress_cfg(
+    tmp_path, "open_bug.pkt\n",
+    [_Case("open_bug.pkt", False), _Case("surprise.pkt", False)],
+  )
+  monkeypatch.setattr(engine, "run_corpus", lambda *a, **k: verdict)
+  step = engine._step_regress(cfg)
+  assert step.status == "failed"
+  assert "UNEXPLAINED: surprise.pkt" in step.detail
+
+
+def test_regress_fails_when_a_declared_case_starts_passing(
+  tmp_path, monkeypatch
+):
+  """A cured bug whose entry stays behind excuses the next real
+  failure of that case."""
+  cfg, verdict = _regress_cfg(
+    tmp_path, "cured.pkt\n", [_Case("cured.pkt", True)]
+  )
+  monkeypatch.setattr(engine, "run_corpus", lambda *a, **k: verdict)
+  step = engine._step_regress(cfg)
+  assert step.status == "failed"
+  assert "STALE DECLARATION" in step.detail
+  assert "agreeing wrongly" in step.detail
