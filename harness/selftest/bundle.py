@@ -1532,6 +1532,11 @@ def classify_mutant(
     )
 
   refused = [r for r in live if r.status == "build_rejected"]
+  # An inert arm carries NEITHER answer, including when it is red. A
+  # scenario whose artifact is byte-identical to the baseline's would
+  # be red without the mutation too, so counting it as a catch would
+  # credit this mutation with a failure it did not cause — the same
+  # rule the corpus engine applies to a KNOWN_RED case.
   inert = [
     r for r in live
     if r.status not in BUILD_REFUSED_STATUSES

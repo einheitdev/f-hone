@@ -731,3 +731,19 @@ def test_pass_statuses_are_the_only_passing_ones() -> None:
   for status in ("aliased", "not_shared", "load_failed",
                  "inconclusive", "unavailable"):
     assert status not in bundle.PASS_STATUSES
+
+
+def test_an_inert_arm_that_is_red_is_not_a_catch() -> None:
+  """It would be red without the mutation too. Crediting it would be
+  the same error as counting a KNOWN_RED case as a detection."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  inert = _isolation_scenario(id="inert")
+  res = bundle.classify_mutant(
+    mut,
+    [bundle.BundleResult(
+      scenario=inert, status="aliased", source_digest="same"
+    )],
+    {"inert": "same"},
+  )
+  assert res.status == "no_effect"
+  assert not res.as_expected
