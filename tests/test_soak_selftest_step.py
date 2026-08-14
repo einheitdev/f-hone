@@ -335,6 +335,62 @@ def test_hunt_step_fails_with_a_diagnosis_not_a_traceback(
   assert "fix: X" in step.detail
 
 
+def _hunt_step_with(tmp_path, monkeypatch, **result_fields):
+  """Run `_step_hunt` against a canned HuntResult."""
+  from harness.agents import pod
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda **k: (True, "hunt OK")
+  )
+  monkeypatch.setattr(engine, "_pick_focus", lambda cfg: None)
+  result = pod.HuntResult(
+    tool_calls={"mcp__kb__record_theory": result_fields.pop("calls", 0)},
+    **result_fields,
+  )
+
+  async def fake_hunt(**kw):
+    return result
+
+  monkeypatch.setattr(pod, "hunt", fake_hunt)
+  return engine._step_hunt(_cfg(tmp_path))
+
+
+def test_a_hunt_that_recorded_a_theory_twice_is_not_a_failure(
+  tmp_path, monkeypatch
+) -> None:
+  """Two calls, one document, nothing lost — and the step must pass.
+
+  The prompt's workflow is record-open then record-outcome, so calls
+  can never equal documents in a correct hunt. The previous test
+  compared exactly those two and could not be satisfied by any run,
+  which is a red line carrying no information — the same defect as a
+  green one that means nothing.
+  """
+  step = _hunt_step_with(
+    tmp_path, monkeypatch, calls=6, theory_writes_persisted=6,
+    theory_docs_written=3,
+  )
+  assert step.status == "ok", step.detail
+  assert "6/6 written" in step.detail
+  assert "3 doc(s)" in step.detail
+
+
+def test_a_hunt_that_lost_a_theory_fails_the_step(
+  tmp_path, monkeypatch
+) -> None:
+  """A refusal the agent never retried is content the kb does not have."""
+  step = _hunt_step_with(
+    tmp_path, monkeypatch, calls=4, theory_writes_persisted=3,
+    theory_docs_written=2,
+    theory_losses=[("vlan-priority", "'surface' is a required property")],
+  )
+  assert step.status == "failed"
+  assert "vlan-priority" in step.detail
+  assert "required property" in step.detail, (
+    "the reason is the whole diagnosis — a count says a write was "
+    "lost, the reason says which mechanism ate it"
+  )
+
+
 def test_a_cycle_that_cannot_hunt_is_not_a_clean_cycle() -> None:
   report = engine.SoakReport(started="t")
   report.steps.append(engine.StepResult(name="preflight", status="ok"))
