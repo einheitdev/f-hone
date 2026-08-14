@@ -131,10 +131,24 @@ class RemoteHost:
     argv.append(command)
     return argv
 
+  @property
+  def bin_dir(self) -> str:
+    """The venv's bin directory on the remote."""
+    return self.hone_bin.rsplit("/", 1)[0] if "/" in self.hone_bin else "."
+
   def wrap(self, argv: list[str]) -> str:
-    """Quote a command for the remote shell, with sudo and env."""
+    """Quote a command for the remote shell, with sudo and env.
+
+    PATH is set explicitly and the venv comes first. `sudo` resets it
+    to `secure_path`, which does not contain the venv, and the steps
+    resolve `fwl` off PATH — so without this every remote step fails
+    with "fwl not found" while the binary sits next to the `hone` that
+    is running. /usr/bin stays on it because the coverage and bundle
+    instruments shell out to clang.
+    """
     env = [
       "env",
+      f"PATH={self.bin_dir}:/usr/local/bin:/usr/bin:/bin",
       f"TMPDIR={self.tmpdir}",
       "PYTHONUNBUFFERED=1",
     ]

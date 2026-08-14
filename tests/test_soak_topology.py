@@ -543,3 +543,14 @@ def test_kb_writable_covers_every_directory_the_writers_use():
     assert name in remote.KB_WRITABLE, (
       f"{name}/ is written by the harness but not carried back"
     )
+
+
+def test_wrap_puts_the_venv_first_on_path():
+  """`sudo` resets PATH to secure_path, which has no venv on it, and
+  every step resolves `fwl` off PATH. Without this the far side fails
+  with "fwl not found" while the binary sits next to the running
+  `hone` — a diagnosis that points at the wrong machine entirely."""
+  host = remote.RemoteHost(host="h")
+  wrapped = host.wrap(["hone", "soak-step", "regress"])
+  assert "PATH=/opt/f-hone/.venv/bin:" in wrapped
+  assert "/usr/bin" in wrapped, "clang is needed by coverage and bundle"
