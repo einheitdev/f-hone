@@ -1208,10 +1208,7 @@ def _selftest_bundle_section(fwl_src: Path, python_bin: str) -> bool:
     shim = make_shim(Path(tmp), fwl_src.resolve(), python_bin)
     try:
       results = bundle_mod.run_scenarios(str(shim))
-      mutants = [
-        bundle_mod.run_mutation(package, mut, python_bin)
-        for mut in bundle_mod.BUNDLE_MUTATIONS
-      ]
+      baseline = bundle_mod.baseline_bundle_digests(str(shim))
     except bundle_mod.BundleUnavailable as exc:
       _console.print(
         f"\n[red bold]>> whole-bundle section could not run[/red "
@@ -1220,6 +1217,26 @@ def _selftest_bundle_section(fwl_src: Path, python_bin: str) -> bool:
         "needs root, clang and a bpffs."
       )
       return False
+    # Deliberately its own try. An unbuildable mutant used to abort
+    # the whole section from inside the block above, discarding the
+    # scenario results that had already been computed and reporting
+    # NOTHING — which is the same silence this harness exists to
+    # eliminate, one level up. A mutant that cannot run is now one
+    # mutant's verdict, never the section's.
+    mutants = []
+    for mut in bundle_mod.BUNDLE_MUTATIONS:
+      try:
+        mutants.append(bundle_mod.run_mutation(
+          package, mut, python_bin, baseline_digests=baseline
+        ))
+      except bundle_mod.BundleUnavailable as exc:
+        mutants.append(bundle_mod.BundleMutantResult(
+          mutation=mut, status="unavailable",
+          detail=(
+            f"the environment stopped being able to run the check "
+            f"partway through the sweep: {exc}"
+          ),
+        ))
 
   _render_bundle_results(results)
   measured = [r for r in results if not r.control]
@@ -1231,19 +1248,8 @@ def _selftest_bundle_section(fwl_src: Path, python_bin: str) -> bool:
       "that property is excused: "
       + ", ".join(r.scenario.id for r in stale)
     )
-  caught = [m for m in mutants if m.status == "detected"]
-  for res in mutants:
-    tag = (
-      "[green]DETECTED[/green]" if res.status == "detected"
-      else f"[red]{res.status.upper()}[/red]"
-    )
-    _console.print(f"{tag}  {res.mutation.id}")
-    if res.detail:
-      _console.print(f"          {res.detail}", markup=False)
-  _console.print(
-    f"[bold]bundle mutation detection {len(caught)}/{len(mutants)}"
-    "[/bold]"
-  )
+  tally = bundle_mod.tally_mutants(mutants)
+  _render_bundle_mutants(mutants, tally)
   declared = [r for r in measured if r.scenario.open_finding]
   if declared:
     _console.print(
@@ -1253,10 +1259,49 @@ def _selftest_bundle_section(fwl_src: Path, python_bin: str) -> bool:
       "are excluded from the mutation signal, never hidden: "
       + ", ".join(r.scenario.id for r in declared)
     )
-  return (
-    all(r.as_expected for r in measured)
-    and all(m.as_expected for m in mutants)
-  )
+  return all(r.as_expected for r in measured) and tally.sound
+
+
+# How each bundle mutation verdict prints. `unrepresentable` is
+# deliberately its own colour: green would read as a catch it is not,
+# and red would read as a harness failure it is not either.
+_MUTANT_TAGS = {
+  "detected": "[green]DETECTED[/green]",
+  "unrepresentable": "[cyan]UNREPRESENTABLE[/cyan]",
+  "undetected": "[red]UNDETECTED[/red]",
+  "no_effect": "[red]NO EFFECT[/red]",
+  "not_applied": "[yellow]NOT APPLIED[/yellow]",
+  "mutant_broken": "[red bold]MUTANT BROKEN[/red bold]",
+  "inconclusive": "[red bold]INCONCLUSIVE[/red bold]",
+}
+
+
+def _render_bundle_mutants(mutants, tally) -> None:
+  """Print each bundle mutation's verdict and the tally beneath it."""
+  for res in mutants:
+    tag = _MUTANT_TAGS.get(res.status, f"[red]{res.status.upper()}[/red]")
+    _console.print(f"{tag}  {res.mutation.id}")
+    if res.detail:
+      _console.print(f"          {res.detail}", markup=False)
+  _console.print(f"[bold]bundle mutation {tally.summary()}[/bold]")
+  if tally.unrepresentable:
+    _console.print(
+      f"[cyan]{len(tally.unrepresentable)} mutation(s) are excluded "
+      "from that denominator[/cyan] — the build REJECTS the defect, so "
+      "it can no longer be planted. That is a product improvement, not "
+      "a catch and not a miss; it is reported so a control that has "
+      "stopped measuring cannot pass for one that still does: "
+      + ", ".join(r.mutation.id for r in tally.unrepresentable)
+    )
+  if not tally.has_control:
+    _console.print(
+      "[red bold]>> the bundle catalogue has NO live positive "
+      "control[/red bold] — every mutation in it is unrepresentable, "
+      "so these scenarios would print the same green against a working "
+      "compiler and a broken one. A run where everything is "
+      "unrepresentable is not a passing run. Add a mutation the "
+      "current compiler will still build."
+    )
 
 
 @main.command("corpus-coverage")
@@ -1830,22 +1875,31 @@ def _run_bundle_mutations(
     f"{len(scenarios)} scenario(s) are live (the rest are declared "
     "open and fail with or without a defect, so they carry no signal)"
   )
+  import tempfile as _tempfile
+
+  from .selftest.engine import make_shim
+
+  with _tempfile.TemporaryDirectory(prefix="hone-bundle-base-") as tmp:
+    shim = make_shim(Path(tmp), fwl_src.resolve(), python_bin)
+    try:
+      baseline = bundle_mod.baseline_bundle_digests(str(shim), scenarios)
+    except bundle_mod.BundleUnavailable as exc:
+      _console.print(f"\n[red bold]UNAVAILABLE[/red bold] — {exc}")
+      sys.exit(2)
   outcomes = []
   for mut in muts:
     try:
       res = bundle_mod.run_mutation(
-        package, mut, python_bin, scenarios=scenarios
+        package, mut, python_bin, scenarios=scenarios,
+        baseline_digests=baseline,
       )
     except bundle_mod.BundleUnavailable as exc:
       _console.print(f"\n[red bold]UNAVAILABLE[/red bold] — {exc}")
       sys.exit(2)
     outcomes.append(res)
-    tag = {
-      "detected": "[green]DETECTED[/green]",
-      "undetected": "[red]UNDETECTED[/red]",
-      "inconclusive": "[red bold]INCONCLUSIVE[/red bold]",
-      "not_applied": "[yellow]NOT APPLIED[/yellow]",
-    }.get(res.status, f"[yellow]{res.status.upper()}[/yellow]")
+    tag = _MUTANT_TAGS.get(
+      res.status, f"[yellow]{res.status.upper()}[/yellow]"
+    )
     _console.print(f"\n{tag}  {mut.id}")
     _console.print(f"          {mut.description}")
     if res.detail:
@@ -1861,18 +1915,29 @@ def _run_bundle_mutations(
       if "UNDETECTED" in line:
         _console.print(
           "          not an assertion gap and not a case gap: `fwl "
-          "test` compiles every policy single-object, so the pinning "
-          "the mutation removes is never emitted there at all. A "
-          "whole emission mode of the compiler is unreachable from "
-          "the corpus, which is what this section covers — measured "
-          "here rather than argued."
+          "test` compiles every policy single-object, so the "
+          "bundle-only emission the mutation changes is never "
+          "produced there at all. A whole emission mode of the "
+          "compiler is unreachable from the corpus, which is what "
+          "this section covers — measured here rather than argued."
         )
-  caught = [r for r in outcomes if r.status == "detected"]
-  _console.print(
-    f"\n[bold]bundle mutation detection {len(caught)}/{len(outcomes)}"
-    f"[/bold]  over {len(live)} live scenario(s)"
-  )
-  if any(not r.as_expected for r in outcomes):
+  tally = bundle_mod.tally_mutants(outcomes)
+  _console.print(f"\n[bold]bundle mutation {tally.summary()}[/bold]")
+  _console.print(f"over {len(live)} live scenario(s)")
+  if tally.unrepresentable:
+    _console.print(
+      f"[cyan]{len(tally.unrepresentable)} excluded from that "
+      "denominator[/cyan] — the build rejects the defect, so it can no "
+      "longer be planted: "
+      + ", ".join(r.mutation.id for r in tally.unrepresentable)
+    )
+  if not tally.has_control:
+    _console.print(
+      "[red bold]>> no live positive control left in this "
+      "selection[/red bold] — everything planted here is "
+      "unrepresentable, so a green scenario set proves nothing."
+    )
+  if not tally.sound:
     sys.exit(1)
 
 
@@ -1887,6 +1952,12 @@ def _render_bundle_results(results) -> None:
       "not_shared": "[red]NOT SHARED[/red]",
       "load_failed": "[red]LOAD FAILED[/red]",
       "inconclusive": "[red bold]INCONCLUSIVE[/red bold]",
+      # A scenario whose bundle the compiler would not emit asserted
+      # nothing. Never a pass, and never as-expected even under an
+      # `open_finding` declaration — a build error must not be able to
+      # stand in for the failure a declaration predicts.
+      "build_rejected": "[red]BUILD REJECTED[/red]",
+      "build_crashed": "[red bold]BUILD CRASHED[/red bold]",
     }.get(res.status, f"[yellow]{res.status.upper()}[/yellow]")
     arm = " [dim](harness control arm)[/dim]" if res.control else ""
     _console.print(f"{tag}  {res.scenario.id}{arm}")

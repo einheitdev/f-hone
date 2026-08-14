@@ -458,6 +458,203 @@ def test_classify_ignores_control_arms() -> None:
   assert res.status == "undetected"
 
 
+# --- the third verdict: unrepresentable ------------------------------
+# The defect became impossible to build. That is neither a catch nor a
+# miss, and the tests below pin every way it could be mistaken for one.
+
+def _rejected(scn, output="fwl.errors.FwlException: error: nope"):
+  """A scenario arm the compiler refused to build."""
+  return bundle.BundleResult(
+    scenario=scn, status="build_rejected", build_output=output
+  )
+
+
+def test_a_refused_build_is_unrepresentable_not_undetected() -> None:
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  live = _isolation_scenario(id="live")
+  res = bundle.classify_mutant(mut, [_rejected(live)])
+  assert res.status == "unrepresentable"
+  assert res.as_expected
+  assert "product improvement" in res.detail
+
+
+def test_unrepresentable_is_not_folded_into_the_detection_rate() -> None:
+  """Its own count and its own denominator, or the rate lies."""
+  mut, other = bundle.BUNDLE_MUTATIONS[0], bundle.BUNDLE_MUTATIONS[0]
+  tally = bundle.tally_mutants([
+    bundle.BundleMutantResult(mutation=mut, status="unrepresentable"),
+    bundle.BundleMutantResult(mutation=other, status="detected"),
+  ])
+  assert len(tally.detected) == 1
+  assert len(tally.representable) == 1
+  assert len(tally.unrepresentable) == 1
+  assert "detection 1/1 representable" in tally.summary()
+  assert "1 unrepresentable" in tally.summary()
+
+
+def test_a_catalogue_of_only_unrepresentables_is_not_a_pass() -> None:
+  """The scenarios would print the same green against a broken
+  compiler, so the run has to go red even though every mutation is
+  individually as-expected."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  tally = bundle.tally_mutants([
+    bundle.BundleMutantResult(mutation=mut, status="unrepresentable"),
+  ])
+  assert all(r.as_expected for r in tally.results)
+  assert not tally.has_control
+  assert not tally.sound
+
+
+def test_one_unrepresentable_beside_a_live_control_is_sound() -> None:
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  tally = bundle.tally_mutants([
+    bundle.BundleMutantResult(mutation=mut, status="unrepresentable"),
+    bundle.BundleMutantResult(mutation=mut, status="detected"),
+  ])
+  assert tally.has_control
+  assert tally.sound
+
+
+def test_a_miss_is_never_laundered_into_unrepresentable() -> None:
+  """One bundle refused, another built a CHANGED artifact and passed.
+  That is a gap in the scenarios and must read as one."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  refused = _isolation_scenario(id="refused")
+  watched = _isolation_scenario(id="watched")
+  res = bundle.classify_mutant(
+    mut,
+    [
+      _rejected(refused),
+      bundle.BundleResult(
+        scenario=watched, status="isolated", source_digest="changed"
+      ),
+    ],
+    {"watched": "baseline"},
+  )
+  assert res.status == "undetected"
+  assert not res.as_expected
+  assert "could not be built" in res.detail
+
+
+def test_an_inert_arm_does_not_make_a_refusal_look_like_a_miss() -> None:
+  """The scenarios whose artifact the mutant did not change could not
+  have observed it; only the refused one ever could."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  refused = _isolation_scenario(id="refused")
+  inert = _isolation_scenario(id="inert")
+  res = bundle.classify_mutant(
+    mut,
+    [
+      _rejected(refused),
+      bundle.BundleResult(
+        scenario=inert, status="isolated", source_digest="same"
+      ),
+    ],
+    {"inert": "same"},
+  )
+  assert res.status == "unrepresentable"
+
+
+def test_a_mutation_that_changes_nothing_anywhere_is_no_effect() -> None:
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  inert = _isolation_scenario(id="inert")
+  res = bundle.classify_mutant(
+    mut,
+    [bundle.BundleResult(
+      scenario=inert, status="isolated", source_digest="same"
+    )],
+    {"inert": "same"},
+  )
+  assert res.status == "no_effect"
+  assert not res.as_expected
+
+
+def test_without_baseline_digests_nothing_is_called_inert() -> None:
+  """A missing baseline must weaken the classification, never decide
+  it: with no digest to compare against, a passing arm stays a miss."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  live = _isolation_scenario(id="live")
+  res = bundle.classify_mutant(mut, [
+    bundle.BundleResult(
+      scenario=live, status="isolated", source_digest="anything"
+    )
+  ])
+  assert res.status == "undetected"
+
+
+def test_a_broken_compiler_is_a_catalogue_bug_not_a_product_win() -> None:
+  """A mutation that crashes the compiler must never read as the
+  compiler having rejected the defect."""
+  mut = bundle.BUNDLE_MUTATIONS[0]
+  live = _isolation_scenario(id="live")
+  res = bundle.classify_mutant(mut, [
+    bundle.BundleResult(
+      scenario=live, status="build_crashed",
+      build_output="NameError: name 'kind' is not defined",
+    )
+  ])
+  assert res.status == "mutant_broken"
+  assert not res.as_expected
+
+
+def test_is_compiler_refusal_separates_diagnostics_from_crashes(
+) -> None:
+  assert bundle.is_compiler_refusal(
+    "Traceback...\nfwl.errors.FwlException: error: map 'x' is SHARED"
+  )
+  assert bundle.is_compiler_refusal("error: this file declares...")
+  assert not bundle.is_compiler_refusal(
+    "Traceback...\n  File 'e.py', line 3\nSyntaxError: invalid syntax"
+  )
+  assert not bundle.is_compiler_refusal("")
+
+
+def test_a_refused_build_is_never_as_expected_even_when_declared(
+) -> None:
+  """A declaration predicts a FAILING assertion, not a missing one. A
+  build error standing in for it would let the declaration outlive the
+  scenario's ability to test anything."""
+  declared = _isolation_scenario(id="d", open_finding="f")
+  res = _rejected(declared)
+  assert not res.passed
+  assert not res.as_expected
+  assert not res.stale_declaration
+
+
+def test_build_refused_statuses_are_never_passes() -> None:
+  for status in bundle.BUILD_REFUSED_STATUSES:
+    assert status not in bundle.PASS_STATUSES
+
+
+def test_sources_digest_is_order_independent_and_content_sensitive(
+) -> None:
+  a = bundle.sources_digest({"lan": "x", "wan": "y"})
+  b = bundle.sources_digest({"wan": "y", "lan": "x"})
+  c = bundle.sources_digest({"lan": "x", "wan": "z"})
+  assert a == b
+  assert a != c
+
+
+def test_no_scenario_is_declared_open_any_more() -> None:
+  """The two `counters_private_*` declarations came off when
+  `_suffix_private_maps` landed and the scenarios started passing. A
+  cured bug whose declaration stays behind excuses the next real
+  failure of the same property; the guard is now the pin-name
+  mutation, which has a live anchor precisely because the fix landed."""
+  declared = [s.id for s in bundle.SCENARIOS if s.open_finding]
+  assert declared == []
+
+
+def test_the_catalogue_still_has_something_it_can_plant() -> None:
+  """`_check_map_scopes` made the whole 'a SHARED map loses its pin'
+  family unrepresentable. If the only remaining member ever goes the
+  same way, this instrument stops measuring — and must say so before a
+  weekend of green cycles is read as evidence."""
+  assert len(bundle.BUNDLE_MUTATIONS) >= 2
+  ids = {m.id for m in bundle.BUNDLE_MUTATIONS}
+  assert "bundle_counters_pin_name_global" in ids
+
+
 # --- the pin audit ---------------------------------------------------
 
 def test_audit_flags_a_private_map_pinned_globally() -> None:

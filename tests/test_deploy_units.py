@@ -91,3 +91,23 @@ def test_the_runbook_does_not_install_deleted_scripts():
       or "hone-soak-summary.sh" not in stripped
     )
   assert not (STAGING / "hone-soak.sh").exists()
+
+
+def test_the_unit_reads_the_env_file_the_preflight_names():
+  """`hunt_capability` tells the operator to put ANTHROPIC_API_KEY in
+  /etc/default/hone-soak. A diagnosis naming a fix that does not work
+  is worse than no diagnosis, so the unit has to read that file."""
+  from harness.soak.engine import hunt_capability  # noqa: F401
+  import inspect
+
+  from harness.soak import engine
+  advice = inspect.getsource(engine.hunt_capability)
+  assert "/etc/default/hone-soak" in advice
+  for name in UNITS:
+    text = (STAGING / name).read_text()
+    if "ExecStart" not in text:
+      continue
+    assert "EnvironmentFile=-/etc/default/hone-soak" in text, (
+      f"{name} does not read the env file the hunt preflight tells "
+      "the operator to write"
+    )

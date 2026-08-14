@@ -14,6 +14,16 @@ Environment=HONE_TARGET=/opt/f/fwl/examples/dogfood_v02.fw
 Environment=HONE_MODEL=claude-opus-4-7
 Environment=HONE_DAILY_BUDGET_USD=10
 Environment=STATE_DIR=/var/log/f-hone/soak
+
+# Operator-supplied secrets and overrides. `-` means the file is
+# optional, so an unconfigured host still starts. This is where
+# ANTHROPIC_API_KEY belongs: the hunt step drives the `claude` CLI,
+# which needs a credential source, and without one every hunt fails
+# — HALF of them the daemon-wiring hunts that are this soak's
+# highest-yield step. The preflight names this file by path, so it
+# has to be a file the unit actually reads.
+EnvironmentFile=-/etc/default/hone-soak
+
 ExecStart=/opt/f-hone/.venv/bin/hone soak --kb /opt/f-knowlege-base --fwl-repo /opt/f --target /opt/f/fwl/examples/dogfood_v02.fw --state-dir /var/log/f-hone/soak
 
 # MUST be root. BPF_PROG_RUN is privileged whenever

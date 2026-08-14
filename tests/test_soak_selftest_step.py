@@ -124,6 +124,9 @@ def _patch_bundle(monkeypatch, scenarios, mutants, raises=None):
 
   monkeypatch.setattr(bundle_mod, "run_scenarios", scen)
   monkeypatch.setattr(
+    bundle_mod, "baseline_bundle_digests", lambda *a, **k: {}
+  )
+  monkeypatch.setattr(
     bundle_mod, "run_mutation",
     lambda *a, **k: mutants.pop(0) if mutants else None,
   )
@@ -177,7 +180,7 @@ def test_bundle_step_ok_when_declared_failures_are_the_only_ones(
   step = engine._step_bundle(_cfg(tmp_path))
   assert step.status == "ok"
   assert "1/2 scenario(s) passing" in step.detail
-  assert "mutation detection 1/1" in step.detail
+  assert "detection 1/1 representable" in step.detail
   assert "failing by declaration" in step.detail
 
 
@@ -211,3 +214,120 @@ def test_bundle_step_fails_when_a_planted_defect_survives(
   step = engine._step_bundle(_cfg(tmp_path))
   assert step.status == "failed"
   assert mut.id in step.detail
+
+
+def test_bundle_step_reports_unrepresentable_without_failing(
+  tmp_path, monkeypatch
+):
+  """A defect the build now rejects is a product improvement. It must
+  neither fail the step nor vanish into the detection rate."""
+  from harness.selftest import bundle as bundle_mod
+  live, gone = bundle_mod.BUNDLE_MUTATIONS[0], bundle_mod.BUNDLE_MUTATIONS[0]
+  _patch_bundle(
+    monkeypatch,
+    [_bundle_result("live", "isolated")],
+    [
+      bundle_mod.BundleMutantResult(mutation=live, status="detected"),
+      bundle_mod.BundleMutantResult(
+        mutation=gone, status="unrepresentable"
+      ),
+    ],
+  )
+  monkeypatch.setattr(bundle_mod, "BUNDLE_MUTATIONS", (live, gone))
+  step = engine._step_bundle(_cfg(tmp_path))
+  assert step.status == "ok"
+  assert "detection 1/1 representable" in step.detail
+  assert "1 unrepresentable" in step.detail
+
+
+def test_bundle_step_fails_when_nothing_can_be_planted_any_more(
+  tmp_path, monkeypatch
+):
+  """A run where everything is unrepresentable is not a passing run:
+  the scenarios would print this same green against a broken
+  compiler."""
+  from harness.selftest import bundle as bundle_mod
+  mut = bundle_mod.BUNDLE_MUTATIONS[0]
+  _patch_bundle(
+    monkeypatch,
+    [_bundle_result("live", "isolated")],
+    [bundle_mod.BundleMutantResult(
+      mutation=mut, status="unrepresentable"
+    )],
+  )
+  monkeypatch.setattr(bundle_mod, "BUNDLE_MUTATIONS", (mut,))
+  step = engine._step_bundle(_cfg(tmp_path))
+  assert step.status == "failed"
+  assert "NO LIVE POSITIVE CONTROL" in step.detail
+
+
+# --- the hunt's capability, checked before it is spent ----------------
+
+def test_hunt_capability_names_a_missing_sdk(monkeypatch) -> None:
+  import builtins
+  real = builtins.__import__
+
+  def fake(name, *a, **k):
+    if name == "claude_agent_sdk":
+      raise ImportError("no module named claude_agent_sdk")
+    return real(name, *a, **k)
+
+  monkeypatch.setattr(builtins, "__import__", fake)
+  ok, why = engine.hunt_capability()
+  assert not ok
+  assert "claude_agent_sdk" in why
+  assert "pip install" in why
+
+
+def test_hunt_capability_names_a_missing_cli(monkeypatch) -> None:
+  monkeypatch.setattr(engine.shutil, "which", lambda _: None)
+  ok, why = engine.hunt_capability()
+  assert not ok
+  assert "npm install -g" in why
+
+
+def test_hunt_capability_names_missing_credentials(
+  monkeypatch, tmp_path
+) -> None:
+  """The failure mode that arrives as an undiagnostic ProcessError."""
+  monkeypatch.setattr(engine.shutil, "which", lambda _: "/usr/bin/claude")
+  monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+  monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+  monkeypatch.setattr(
+    engine.os.path, "expanduser", lambda _: str(tmp_path)
+  )
+  ok, why = engine.hunt_capability()
+  assert not ok
+  assert "no credential source" in why
+  assert "daemon-wiring" in why
+
+
+def test_hunt_capability_accepts_an_api_key(monkeypatch, tmp_path) -> None:
+  monkeypatch.setattr(engine.shutil, "which", lambda _: "/usr/bin/claude")
+  monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+  monkeypatch.setattr(
+    engine.os.path, "expanduser", lambda _: str(tmp_path)
+  )
+  ok, why = engine.hunt_capability()
+  assert ok
+  assert "ANTHROPIC_API_KEY" in why
+
+
+def test_hunt_step_fails_with_a_diagnosis_not_a_traceback(
+  tmp_path, monkeypatch
+) -> None:
+  """`did not run` must never reach a caller looking like a pass, and
+  it must arrive with the fix attached."""
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda: (False, "not logged in; fix: X")
+  )
+  step = engine._step_hunt(_cfg(tmp_path))
+  assert step.status == "failed"
+  assert "fix: X" in step.detail
+
+
+def test_a_cycle_that_cannot_hunt_is_not_a_clean_cycle() -> None:
+  report = engine.SoakReport(started="t")
+  report.steps.append(engine.StepResult(name="preflight", status="ok"))
+  report.steps.append(engine.StepResult(name="hunt", status="failed"))
+  assert not report.ok

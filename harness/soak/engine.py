@@ -39,6 +39,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -177,6 +178,75 @@ def preflight_oracles(fwl_bin: str, timeout: float = 120.0) -> str:
   )
 
 
+def hunt_capability() -> tuple[bool, str]:
+  """Can the agentic hunt start on this host at all?
+
+  Three things have to be true, and each one fails differently:
+
+    1. `claude_agent_sdk` is importable;
+    2. the `claude` CLI the SDK spawns is on PATH and runs;
+    3. that CLI has a credential source.
+
+  Without this the third failure arrives as
+  `ProcessError: Command failed with exit code 1`, from inside the
+  SDK's transport, ten to twenty minutes into a cycle. That is loud but
+  it is not a diagnosis, and the operator reading it does not learn
+  that the host is simply not logged in.
+
+  It matters more than it looks. Half of soak cycles draw
+  `--focus daemon-wiring`, and the daemon hunt is where the yield has
+  been — one $3.16 run produced three confirmed findings against zero
+  compiler bugs from ~3,400 fuzz candidates. A soak whose hunts cannot
+  start has lost the most productive half of itself while every other
+  step still prints green.
+
+  Returns:
+    (True, description) when the hunt can be attempted, else
+    (False, a diagnosis naming what is missing and how to fix it).
+
+  A negative answer is definitive: with no credential source at all the
+  CLI cannot authenticate. A positive one is not — an expired token
+  still looks like a token from here — so the hunt step remains the
+  proof, and this only removes the class of failure that has no
+  diagnosis attached.
+  """
+  try:
+    import claude_agent_sdk  # noqa: F401
+  except ImportError as exc:
+    return False, (
+      f"claude_agent_sdk is not importable ({exc}). The hunt cannot "
+      "run at all. Fix: pip install -e '.[dev,fuzz]' into the venv "
+      "this soak runs from."
+    )
+  cli = shutil.which("claude")
+  if cli is None:
+    return False, (
+      "the `claude` CLI is not on PATH. claude_agent_sdk drives the "
+      "hunt by spawning it, so the SDK alone is not enough. Fix: "
+      "npm install -g @anthropic-ai/claude-code"
+    )
+  home = Path(os.path.expanduser("~"))
+  sources = []
+  if os.environ.get("ANTHROPIC_API_KEY"):
+    sources.append("ANTHROPIC_API_KEY")
+  if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+    sources.append("CLAUDE_CODE_OAUTH_TOKEN")
+  if (home / ".claude" / ".credentials.json").exists():
+    sources.append(f"{home}/.claude/.credentials.json")
+  if not sources:
+    return False, (
+      f"the `claude` CLI at {cli} has no credential source for this "
+      f"user (uid={os.geteuid()}, HOME={home}): no "
+      "ANTHROPIC_API_KEY, no CLAUDE_CODE_OAUTH_TOKEN, and no "
+      f"{home}/.claude/.credentials.json. Every hunt this cycle and "
+      "every cycle after it will fail, and HALF of them are the "
+      "daemon-wiring hunts that are this soak's highest-yield step. "
+      "Fix: put ANTHROPIC_API_KEY in /etc/default/hone-soak (the "
+      "unit reads it) or run `claude` once as this user to log in."
+    )
+  return True, f"hunt OK ({cli}, credentials via {sources[0]})"
+
+
 def _entropy_seed() -> int:
   """A fresh 32-bit seed per run.
 
@@ -201,6 +271,17 @@ def run_cycle(cfg: SoakConfig) -> SoakReport:
       StepResult(name="preflight", status="failed", detail=str(exc))
     )
     return report
+  # The hunt's capability is reported HERE, in the line the runbook
+  # tells the operator to read, rather than only at the hunt step
+  # 60-80 minutes later. It does not abort the cycle — the other nine
+  # steps are real measurements without it — but a cycle that cannot
+  # hunt is a degraded cycle and must say so before anyone walks away
+  # from it.
+  hunt_ok, hunt_detail = hunt_capability()
+  if not hunt_ok:
+    detail += f"; HUNT CANNOT RUN — {hunt_detail}"
+  else:
+    detail += f"; {hunt_detail}"
   report.steps.append(
     StepResult(name="preflight", status="ok", detail=detail)
   )
@@ -351,6 +432,13 @@ def _step_bundle(cfg: SoakConfig) -> StepResult:
   quietly skipped this would report a wall of green over a class of
   defect it never looked at, which is the defect this whole harness
   was built to stop.
+
+  A mutation the compiler now refuses to BUILD is reported as
+  `unrepresentable` and counted apart from both detected and
+  undetected. It does not fail the step — the product got better — but
+  it does not silently vanish either, and a cycle in which EVERY bundle
+  mutation is unrepresentable fails: at that point the scenarios have
+  no positive control and their green means nothing.
   """
   def go() -> StepResult:
     from ..selftest import bundle as bundle_mod
@@ -362,10 +450,7 @@ def _step_bundle(cfg: SoakConfig) -> StepResult:
                        "python3")
       try:
         results = bundle_mod.run_scenarios(str(shim))
-        mutants = [
-          bundle_mod.run_mutation(package, mut)
-          for mut in bundle_mod.BUNDLE_MUTATIONS
-        ]
+        baseline = bundle_mod.baseline_bundle_digests(str(shim))
       except bundle_mod.BundleUnavailable as exc:
         return StepResult(
           name="bundle", status="failed",
@@ -374,15 +459,39 @@ def _step_bundle(cfg: SoakConfig) -> StepResult:
             "the artifact set went unmeasured this cycle"
           ),
         )
+      # Its own loop, outside the try above, so one unbuildable mutant
+      # cannot discard the scenario results that already ran. That is
+      # exactly what used to happen, and a whole section of the cycle
+      # reported nothing because of it.
+      mutants = []
+      for mut in bundle_mod.BUNDLE_MUTATIONS:
+        try:
+          mutants.append(bundle_mod.run_mutation(
+            package, mut, baseline_digests=baseline
+          ))
+        except bundle_mod.BundleUnavailable as exc:
+          mutants.append(bundle_mod.BundleMutantResult(
+            mutation=mut, status="unavailable",
+            detail=f"could not run this mutant: {exc}",
+          ))
     measured = [r for r in results if not r.control]
     passing = [r for r in measured if r.passed]
-    caught = [m for m in mutants if m.status == "detected"]
+    tally = bundle_mod.tally_mutants(mutants)
     detail = (
       f"{len(passing)}/{len(measured)} scenario(s) passing, "
-      f"mutation detection {len(caught)}/{len(mutants)}"
+      f"{tally.summary()}"
     )
     bad = [r.scenario.id for r in measured if not r.as_expected]
     bad += [m.mutation.id for m in mutants if not m.as_expected]
+    if not tally.has_control:
+      return StepResult(
+        name="bundle", status="failed",
+        detail=(
+          f"{detail} — NO LIVE POSITIVE CONTROL: every bundle mutation "
+          "is unrepresentable, so these scenarios would print this "
+          "same green against a broken compiler"
+        ),
+      )
     if not bad:
       declared = [r for r in measured if r.scenario.open_finding]
       if declared:
@@ -707,6 +816,14 @@ def _pick_focus(cfg: SoakConfig, rng=None) -> str | None:
 def _step_hunt(cfg: SoakConfig) -> StepResult:
   """Run the agentic hunt, gated on the day's spend."""
   def go() -> StepResult:
+    # Checked here as well as at preflight, because the answer names
+    # the fix and the SDK's own failure does not: an unauthenticated
+    # host raises `ProcessError: Command failed with exit code 1` from
+    # inside the transport, which is loud, correctly counted as a
+    # failure, and completely undiagnostic.
+    can_hunt, why = hunt_capability()
+    if not can_hunt:
+      return StepResult(name="hunt", status="failed", detail=why)
     spent = _read_spend(cfg)
     if spent >= cfg.daily_budget_usd:
       return StepResult(

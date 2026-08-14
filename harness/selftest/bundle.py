@@ -40,10 +40,43 @@ This module never modifies the compiler. It drives `fwl compile
 hands it a shim bound to a mutant tree), reads the artifacts, and does
 its own loading via libbpf so that the instrument does not share code
 with the thing it measures.
+
+The three verdicts
+------------------
+A planted bundle defect has three ways to end, not two, and collapsing
+any pair of them loses the thing the reader needs:
+
+  detected        a scenario went red. The oracle works.
+  undetected      the mutant built, its artifact CHANGED, a scenario
+                  watched it and passed anyway. A gap in the scenarios.
+  unrepresentable the anchor matched, the mutant compiler ran, and the
+                  PRODUCT refused to emit the bundle. The defect cannot
+                  be built any more.
+
+The third is not a softer `undetected` and it is not a quiet
+`detected`. It says the compiler grew a guard that makes the defect
+impossible to express, which is a better outcome than catching it
+downstream — and it says the positive control that used to watch that
+property has stopped measuring. Both halves matter, so it gets its own
+count and its own denominator: `tally_mutants().representable` is what
+a detection rate may be taken over.
+
+Two things it must never become. It is NOT `not_applied` — there the
+anchor missed and nothing was ever planted, which is a bug in this
+catalogue rather than a fact about the product. And it must never
+forgive a miss: `classify_mutant` looks for a buildable, changed,
+still-passing scenario FIRST, so a mutant that one bundle refused and
+another let through reports `undetected`.
+
+Finally, unrepresentable everywhere is a FAILING run. A catalogue in
+which nothing can still be planted has no positive control at all, and
+its scenarios would print the same green against a working compiler and
+a broken one. `BundleMutationTally.has_control` is that gate.
 """
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import re
 import shutil
@@ -58,6 +91,11 @@ from .mutations import Mutation
 # Verdicts. `isolated`/`shared` are the two passes; everything else
 # fails, and each names a different fix.
 PASS_STATUSES = ("isolated", "shared")
+
+# Scenario outcomes where `fwl compile --bundle` never produced an
+# artifact, so nothing about the asserted property was observed. They
+# are never a pass and never as-expected, declared open or not.
+BUILD_REFUSED_STATUSES = ("build_rejected", "build_crashed")
 
 # Debian/Ubuntu multiarch puts asm/* under a triplet path that
 # `clang -target bpf` does not search by default.
@@ -81,6 +119,48 @@ class BundleUnavailable(RuntimeError):
   verdict: an environment that cannot run the check must never produce
   something a caller can mistake for a pass.
   """
+
+
+class BuildRejected(BundleUnavailable):
+  """`fwl compile --bundle` refused to emit this bundle.
+
+  A subclass of `BundleUnavailable` on purpose: for the compiler under
+  measurement a refused build is still an environment that produced no
+  artifact, and no existing caller may quietly inherit it as a pass.
+  What changes is that a MUTANT's refused build means something else
+  entirely — the product now rejects at build time exactly the defect
+  the mutation plants — so the mutant path catches this subclass and
+  reports `unrepresentable` instead. See `classify_mutant`.
+
+  `output` carries the compiler's own diagnostic verbatim, because the
+  difference between "the emitter refused this" and "the mutation
+  produced a compiler that crashes" is the difference between a product
+  improvement and a catalogue bug, and only the text distinguishes
+  them.
+  """
+
+  def __init__(
+    self, message: str, *, returncode: int = 0, output: str = ""
+  ) -> None:
+    super().__init__(message)
+    self.returncode = returncode
+    self.output = output
+
+
+# `FwlError.format()` writes `error: ...`; a codegen error raised past
+# the CLI's handler arrives as a traceback whose last line names
+# `FwlException`. Either one is the compiler REFUSING the program.
+# Anything else that stops the build — a NameError, a SyntaxError, an
+# IndentationError from a botched anchor edit — is the mutation having
+# broken the compiler rather than the compiler having rejected the
+# defect, and must never be read as a product improvement.
+def is_compiler_refusal(output: str) -> bool:
+  """True when a failed build carries fwl's own diagnostic."""
+  if "FwlException" in output:
+    return True
+  return any(
+    line.strip().startswith("error: ") for line in output.splitlines()
+  )
 
 
 @dataclass(frozen=True)
@@ -152,6 +232,13 @@ class BundleResult:
   # True when this arm is hone's own control (artifacts rewritten
   # zone-private by the harness), not the compiler's own output.
   control: bool = False
+  # sha256 over this arm's emitted C, zone by zone. Compared against
+  # the unmutated compiler's digest for the same scenario so a mutation
+  # that changed nothing in this bundle can be told from one that did.
+  # "" when no artifact was produced.
+  source_digest: str = ""
+  # The compiler's own words when it refused the build.
+  build_output: str = ""
 
   @property
   def passed(self) -> bool:
@@ -165,8 +252,15 @@ class BundleResult:
     A scenario with `open_finding` set is expected to fail; a
     scenario without one is expected to pass. `inconclusive` is never
     as-expected — an unproven assertion is not a result.
+
+    Nor is a refused build, declaration or no. A scenario whose bundle
+    the compiler would not emit asserted nothing about isolation or
+    sharing, so counting it as the expected failure of an open finding
+    would let a build error stand in for evidence.
     """
     if self.status == "inconclusive":
+      return False
+    if self.status in BUILD_REFUSED_STATUSES:
       return False
     if self.scenario.open_finding:
       return not self.passed
@@ -288,10 +382,20 @@ SCENARIOS: tuple[Scenario, ...] = (
     drive_zone="lan",
     drive_packet=tcp_frame(dst_port=80),
     expect_drive_action="pass",
+    # No `open_finding` any more: the merge brought
+    # `_suffix_private_maps` and the emitter names this map
+    # `fwl_counters_<zone>`, so
+    # finding/2026-08-11-multizone-counter-map-pin-collision is FIXED
+    # on this branch and the scenario passes. The declaration was
+    # dropped the moment it started passing, per this module's own
+    # rule — a cured bug whose declaration stays behind excuses the
+    # next real failure of the same property. The guard on the
+    # property is now `bundle_counters_pin_name_global` below, which
+    # is a real positive control because the fix gave it an anchor.
+    #
     # The load succeeds here — equal max_entries reuse the pin
-    # cleanly — and the damage is silent, which is why the assertion
-    # has to be behavioural.
-    open_finding="2026-08-11-multizone-counter-map-pin-collision",
+    # cleanly — and the damage would be silent, which is why the
+    # assertion has to be behavioural.
   ),
   Scenario(
     id="counters_private_unequal_slots",
@@ -304,7 +408,14 @@ SCENARIOS: tuple[Scenario, ...] = (
     drive_zone="lan",
     drive_packet=tcp_frame(dst_port=80),
     expect_drive_action="pass",
-    open_finding="2026-08-11-multizone-counter-map-pin-collision",
+    # Declaration dropped for the same reason as the scenario above.
+    # Note what changed for THIS one specifically: the loud half of
+    # the collision (two zones pinning one name with different
+    # max_entries) is now refused at BUILD time by
+    # `_check_bundle_pinned_maps`, so under the pin-name mutation this
+    # scenario reports `build_rejected` rather than `load_failed`. The
+    # silent half is still only visible by loading, which is what the
+    # equal-slots scenario above is for.
   ),
   Scenario(
     id="conntrack_shared_across_zones",
@@ -339,23 +450,34 @@ def by_id(scenario_id: str) -> Scenario | None:
 # describes neither: the corpus contains no multi-zone bundle load and
 # never will, because `fwl test` runs one object at a time.
 #
-# NOTE ON THE MUTATION THIS CATALOGUE DOES *NOT* CONTAIN.
-# The obvious member — "strip the per-zone suffix off a zone-private
-# map's pinned name" — has no anchor on this branch, because the
-# suffixing does not exist here. `_suffix_private_maps` is the FIX,
-# and it lives on `f-rig`; the compiler in this workspace still emits
-# `fwl_counters`, `fwl_rl_map_N`, `fwl_geoip_N` and `fwl_log_sample`
-# under bundle-global names. Writing the mutation anyway would mean
-# inventing an anchor, and planting a defect that is already present
-# is not a positive control — it is a no-op that would score whatever
-# the baseline scores.
+# WHY THIS CATALOGUE CHANGED SHAPE (2026-08-14).
 #
-# The two `counters_private_*` scenarios above therefore run against
-# the REAL defect rather than a planted copy of it, and are declared
-# `open_finding`. When the emitter fix lands on this branch, delete
-# those declarations (the run will report them stale until you do) and
-# add the suffix-stripping mutation here: at that point it will have
-# an anchor and will be a genuine control.
+# It used to say the suffix-stripping mutation had no anchor: the
+# suffixing was the FIX, it lived on `f-rig`, and this branch's emitter
+# still pinned `fwl_counters`, `fwl_rl_map_N`, `fwl_geoip_N` and
+# `fwl_log_sample` under bundle-global names. That is no longer true.
+# The merge brought the `_MAP_KINDS` registry; every PRIVATE map now
+# takes its emitted name from `MapNames.qualified`, and the two
+# `counters_private_*` scenarios started passing. Per this module's own
+# recorded rule the declarations came off and the mutation went in —
+# `bundle_counters_pin_name_global` below, which has a real anchor
+# precisely BECAUSE the fix landed.
+#
+# The trade in the other direction is the one worth reading. Master's
+# `_check_map_scopes` refuses, at build time, a bundle where a SHARED
+# map is declared without LIBBPF_PIN_BY_NAME — which is exactly what
+# `bundle_conntrack_pin_dropped` plants. That mutation can therefore no
+# longer be BUILT, and the whole "a SHARED map loses its pin" family
+# went with it: `bundle_nat_pin_dropped`, which the old Next Steps list
+# proposed as the second member here, would be refused by the identical
+# check and is not worth writing. The harness reports this as
+# `unrepresentable` — not a detection, not a miss, counted apart from
+# both (see `BundleMutantResult`).
+#
+# The mutation is KEPT rather than deleted, and that is deliberate: it
+# is now a standing test that the build-time guard is still there. A
+# day when it stops being unrepresentable is a day the compiler lost a
+# check, and the run will say so by reporting it undetected.
 BUNDLE_MUTATIONS: tuple[Mutation, ...] = (
   Mutation(
     id="bundle_conntrack_pin_dropped",
@@ -393,6 +515,50 @@ BUNDLE_MUTATIONS: tuple[Mutation, ...] = (
     ),
     oracle="bpf",
   ),
+  Mutation(
+    id="bundle_counters_pin_name_global",
+    description=(
+      "a zone-PRIVATE map keeps its bundle-global name in a bundle — "
+      "every zone's fwl_counters resolves to one kernel map, so slot "
+      "k is one zone's counter and a different zone's counter at the "
+      "same time"
+    ),
+    target="emitter.py",
+    # The replacement for `bundle_conntrack_pin_dropped` as this
+    # instrument's live positive control, and it exists only because
+    # the emitter fix landed: before `MapNames.qualified` there was
+    # nothing here to break.
+    #
+    # `self.zone is not None` is true exactly in bundle emission, so
+    # flipping it to `is None` disables the per-zone renaming for
+    # bundles and leaves it inert for single-object emission — which
+    # is the historical defect
+    # (finding/2026-08-11-multizone-counter-map-pin-collision)
+    # reproduced exactly, not approximated.
+    #
+    # It survives `_check_map_scopes` on purpose, and that is the
+    # measurement: rule 2 only fires for a name that did NOT come from
+    # `MapNames`, and this one did. So the build-time guard cannot see
+    # it and only a whole-bundle LOAD can — which is the property this
+    # module exists to have. Expect:
+    #   counters_private_equal_slots   -> ALIASED (one kernel map id
+    #     in both zones, and lan's packet moves wan's counter)
+    #   counters_private_unequal_slots -> build_rejected, because the
+    #     differing max_entries trip `_check_bundle_pinned_maps`. The
+    #     loud half of the defect IS caught at build time now; the
+    #     silent half is not, and the silent half is the dangerous one.
+    find=(
+      "      kind.scope is MapScope.PRIVATE\n"
+      "      and kind.private_name is not None\n"
+      "      and self.zone is not None\n"
+    ),
+    replace=(
+      "      kind.scope is MapScope.PRIVATE\n"
+      "      and kind.private_name is not None\n"
+      "      and self.zone is None\n"
+    ),
+    oracle="bpf",
+  ),
 )
 
 
@@ -406,7 +572,35 @@ def mutation_by_id(mutation_id: str) -> Mutation | None:
 
 @dataclass
 class BundleMutantResult:
-  """Did the bundle oracle notice a planted cross-zone defect?"""
+  """Did the bundle oracle notice a planted cross-zone defect?
+
+  Six outcomes, and the three that are not `detected`/`undetected` are
+  the point of this class:
+
+    detected        a live scenario went red — the oracle saw it
+    undetected      a live scenario built with a CHANGED artifact and
+                    still passed. A gap in the scenarios.
+    unrepresentable the anchor matched and the mutant compiler ran, and
+                    the PRODUCT refused to emit the bundle. The defect
+                    can no longer be built, so this positive control
+                    has stopped measuring — but it stopped because the
+                    compiler got better, not because the harness got
+                    worse. Counted apart from both of the above; see
+                    `tally_mutants` for why the distinction has to
+                    reach the denominator and not only the prose.
+    no_effect       every live scenario built an artifact byte-
+                    identical to the baseline's. The mutation is an
+                    equivalent program here and proves nothing.
+    not_applied     the anchor did not match. A CATALOGUE bug — the
+                    defect was never planted, so nothing was measured.
+                    Do not confuse it with `unrepresentable`, which is
+                    a PRODUCT result: there the anchor matched and the
+                    mutant was built.
+    mutant_broken   the build failed with something that is not an fwl
+                    diagnostic, so the mutation broke the compiler
+                    rather than being refused by it. Also a catalogue
+                    bug.
+  """
 
   mutation: Mutation
   status: str
@@ -415,8 +609,110 @@ class BundleMutantResult:
 
   @property
   def as_expected(self) -> bool:
-    """True when the planted defect was caught."""
-    return self.status == "detected"
+    """True when this outcome needs no action from the harness owner.
+
+    `unrepresentable` joins `detected` here, and it is the only
+    forgiving thing in this module. The reason it is safe: it is not
+    forgiveness of a MISS. A miss requires a buildable mutant that the
+    scenarios watched and failed to notice, and that is `undetected`,
+    which is checked first and never reachable from here. What is
+    forgiven is a defect the product will not let anyone build.
+
+    The cost of that forgiveness is paid at the catalogue level rather
+    than per mutation: see `tally_mutants().has_control`, which goes
+    false — and takes the whole section red — as soon as nothing in the
+    catalogue can still be planted. One unrepresentable mutation is a
+    product improvement; a catalogue of them is an instrument that has
+    stopped measuring.
+    """
+    return self.status in ("detected", "unrepresentable")
+
+
+@dataclass(frozen=True)
+class BundleMutationTally:
+  """The bundle catalogue's numbers, with their denominators.
+
+  There are two denominators and they are not interchangeable.
+  `representable` is what a detection rate may be taken over — the
+  mutations that could still be built and therefore could still be
+  caught. `applied` includes the unrepresentable ones and exists so a
+  reader can see how much of the catalogue has aged out.
+  """
+
+  results: tuple[BundleMutantResult, ...]
+
+  @property
+  def applied(self) -> tuple[BundleMutantResult, ...]:
+    """Mutations whose anchor matched, so a defect was planted."""
+    return tuple(
+      r for r in self.results
+      if r.status not in ("not_applied", "mutant_broken")
+    )
+
+  @property
+  def representable(self) -> tuple[BundleMutantResult, ...]:
+    """Applied mutations the product will still let anyone build."""
+    return tuple(
+      r for r in self.applied if r.status != "unrepresentable"
+    )
+
+  @property
+  def detected(self) -> tuple[BundleMutantResult, ...]:
+    """Mutations a live scenario went red on."""
+    return tuple(r for r in self.results if r.status == "detected")
+
+  @property
+  def unrepresentable(self) -> tuple[BundleMutantResult, ...]:
+    """Mutations the build now refuses to emit."""
+    return tuple(
+      r for r in self.results if r.status == "unrepresentable"
+    )
+
+  @property
+  def has_control(self) -> bool:
+    """True when at least one planted defect can still be built.
+
+    False is a RED result even though every individual mutation may be
+    as-expected. A catalogue in which nothing can be planted any more
+    has no positive control: the scenarios would report the same green
+    against a working compiler and a broken one, which is the exact
+    condition this workspace exists to make impossible. A run where
+    everything is unrepresentable is not a passing run.
+    """
+    return bool(self.representable) or not self.results
+
+  @property
+  def sound(self) -> bool:
+    """True when every mutation behaved and a control still exists."""
+    return (
+      all(r.as_expected for r in self.results) and self.has_control
+    )
+
+  def summary(self) -> str:
+    """One line carrying every count with its denominator."""
+    line = (
+      f"detection {len(self.detected)}/{len(self.representable)} "
+      f"representable, catalogue {len(self.results)}"
+    )
+    if self.unrepresentable:
+      line += (
+        f", {len(self.unrepresentable)} unrepresentable "
+        "(the build rejects it)"
+      )
+    other = [
+      r for r in self.results
+      if r.status not in ("detected", "unrepresentable")
+    ]
+    if other:
+      line += "; " + ", ".join(f"{r.mutation.id}={r.status}" for r in other)
+    return line
+
+
+def tally_mutants(
+  results: list[BundleMutantResult] | tuple[BundleMutantResult, ...]
+) -> BundleMutationTally:
+  """Aggregate bundle mutation outcomes with their denominators."""
+  return BundleMutationTally(results=tuple(results))
 
 
 # --- libbpf plumbing -------------------------------------------------
@@ -695,9 +991,12 @@ def emit_bundle(
 ) -> list[str]:
   """Compile `policy` into `out_dir` as a bundle; return zone names.
 
-  Raises BundleUnavailable when the compiler refuses the policy — a
-  bundle check that silently measures nothing is the failure mode this
-  whole module exists to prevent, so it is an exception, not a verdict.
+  Raises BuildRejected when the compiler refuses the policy — a bundle
+  check that silently measures nothing is the failure mode this whole
+  module exists to prevent, so it is an exception, not a verdict. It is
+  a BundleUnavailable subclass, so a caller that only knows the parent
+  still fails loudly; `run_mutation` is the one caller for which a
+  refused build is a distinct and useful answer.
   """
   out_dir.mkdir(parents=True, exist_ok=True)
   src = out_dir / "policy.fw"
@@ -707,9 +1006,12 @@ def emit_bundle(
     capture_output=True, text=True, timeout=timeout,
   )
   if proc.returncode != 0:
-    raise BundleUnavailable(
+    output = (proc.stderr or proc.stdout).strip()
+    raise BuildRejected(
       f"`fwl compile --bundle` failed (rc={proc.returncode}): "
-      f"{(proc.stderr or proc.stdout).strip()[:400]}"
+      f"{output[-400:]}",
+      returncode=proc.returncode,
+      output=output,
     )
   zones = sorted(
     p.name[: -len(".bpf.c")] for p in out_dir.glob("*.bpf.c")
@@ -833,11 +1135,40 @@ def check_scenario(
   the check discriminates rather than always failing. The measured
   verdict is never taken from a control arm.
 
+  A build the compiler refuses becomes a `build_rejected` (or, when the
+  refusal is not the compiler's own diagnostic, `build_crashed`)
+  verdict rather than an exception, so ONE unbuildable scenario cannot
+  take the rest of the section down with it. Neither is ever a pass and
+  neither is ever as-expected; what they buy is that the scenarios that
+  CAN be built still get run and still get reported.
+
   Raises BundleUnavailable when the environment cannot run the check.
   """
   with tempfile.TemporaryDirectory(prefix="hone-bundle-") as tmp:
     work = Path(tmp)
-    zones = emit_bundle(fwl_bin, scenario.policy, work, timeout)
+    try:
+      zones = emit_bundle(fwl_bin, scenario.policy, work, timeout)
+    except BuildRejected as exc:
+      refusal = is_compiler_refusal(exc.output)
+      return BundleResult(
+        scenario=scenario,
+        status="build_rejected" if refusal else "build_crashed",
+        control=control,
+        build_output=exc.output,
+        detail=(
+          "`fwl compile --bundle` refused this bundle "
+          f"(rc={exc.returncode}). "
+          + (
+            "The refusal is the compiler's own diagnostic, so the "
+            "bundle was rejected, not crashed into: "
+            if refusal else
+            "The failure is NOT an fwl diagnostic, so the compiler "
+            "was broken rather than the bundle refused — treat this "
+            "as a defect in whatever produced this tree: "
+          )
+          + exc.output[-400:]
+        ),
+      )
     objects: dict[str, Path] = {}
     sources: dict[str, str] = {}
     for zone in zones:
@@ -855,7 +1186,31 @@ def check_scenario(
         if not obj.exists():
           _clang_compile(work / f"{zone}.bpf.c", obj)
       objects[zone] = obj
-    return _load_and_assert(scenario, zones, objects, sources, control)
+    result = _load_and_assert(
+      scenario, zones, objects, sources, control
+    )
+    result.source_digest = sources_digest(sources)
+    return result
+
+
+def sources_digest(sources: dict[str, str]) -> str:
+  """A stable digest of one bundle's emitted C, zone by zone.
+
+  Used to tell a mutation that changed this bundle from one that did
+  not. A mutant whose artifact is byte-identical to the baseline's is
+  an equivalent program for this scenario — it could not be observed
+  here no matter how good the assertion is — and calling that
+  `undetected` would report a scenario gap that does not exist. The
+  same reasoning retired `conntrack_created_as_invalid` from the corpus
+  catalogue; this makes it a measurement instead of a judgement call.
+  """
+  digest = hashlib.sha256()
+  for zone in sorted(sources):
+    digest.update(zone.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(sources[zone].encode("utf-8"))
+    digest.update(b"\0")
+  return digest.hexdigest()
 
 
 def _load_and_assert(
@@ -1110,21 +1465,47 @@ def run_scenarios(
 
 
 def classify_mutant(
-  mutation: Mutation, results: list[BundleResult]
+  mutation: Mutation,
+  results: list[BundleResult],
+  baseline_digests: dict[str, str] | None = None,
 ) -> BundleMutantResult:
-  """Decide whether the bundle oracle noticed a planted defect.
+  """Decide what the bundle oracle made of a planted defect.
 
   Only scenarios that are supposed to pass can carry the signal: a
   scenario already declared open fails with and without the mutation,
   so counting it would credit the oracle with a catch it did not make
   — the same rule the corpus engine applies to KNOWN_RED cases.
 
-  `inconclusive` is reported on its own rather than folded into
-  either answer. A mutant that breaks a scenario's preconditions has
-  changed something, but the asserted property was never evaluated,
-  and calling that a detection would let a broken scenario look like
-  a working oracle.
+  Each live scenario lands in one of four buckets, and the ORDER they
+  are consulted in is the whole design:
+
+    red        built, artifact changed, property broke   -> detected
+    green      built, artifact changed, property held    -> undetected
+    refused    the compiler would not emit this bundle   -> unrepres.
+    inert      built, artifact identical to the baseline -> no_effect
+
+  `undetected` is checked BEFORE `unrepresentable` on purpose. A mutant
+  that one scenario could not build and another watched, saw change,
+  and let through is a MISS, and the new verdict must not become a way
+  to launder one. Only when no scenario both built a changed artifact
+  and passed can a refusal be the answer.
+
+  `inert` exists so the opposite mistake is also impossible. Without
+  it, a mutation that changes nothing in these particular bundles reads
+  as `undetected` and sends someone to write a scenario for a defect
+  that is not there — which is how `conntrack_created_as_invalid` was
+  once reported as a coverage gap. `baseline_digests` maps scenario id
+  to the unmutated compiler's artifact digest; without it no scenario
+  can be called inert and the classification simply loses that bucket
+  rather than guessing.
+
+  `inconclusive` is reported on its own rather than folded into any
+  answer. A mutant that breaks a scenario's preconditions has changed
+  something, but the asserted property was never evaluated, and calling
+  that a detection would let a broken scenario look like a working
+  oracle.
   """
+  digests = baseline_digests or {}
   measured = [r for r in results if not r.control]
   live = [r for r in measured if not r.scenario.open_finding]
   if not live:
@@ -1135,15 +1516,55 @@ def classify_mutant(
         "could have gone from green to red. Nothing was measured."
       ),
     )
-  caught = [r for r in live if r.status not in PASS_STATUSES
-            and r.status != "inconclusive"]
-  murky = [r for r in live if r.status == "inconclusive"]
+
+  crashed = [r for r in live if r.status == "build_crashed"]
+  if crashed:
+    names = ", ".join(r.scenario.id for r in crashed)
+    return BundleMutantResult(
+      mutation=mutation, status="mutant_broken", results=results,
+      detail=(
+        f"{len(crashed)}/{len(live)} live scenario(s) failed to build "
+        f"with something that is not an fwl diagnostic ({names}). The "
+        "mutation broke the compiler instead of planting a defect in "
+        "it, so this measured nothing — fix the anchor. This is a "
+        "catalogue bug, NOT the product rejecting the defect."
+      ),
+    )
+
+  refused = [r for r in live if r.status == "build_rejected"]
+  inert = [
+    r for r in live
+    if r.status not in BUILD_REFUSED_STATUSES
+    and r.source_digest
+    and digests.get(r.scenario.id) == r.source_digest
+  ]
+  inert_ids = {id(r) for r in inert}
+  observable = [
+    r for r in live
+    if r.status not in BUILD_REFUSED_STATUSES and id(r) not in inert_ids
+  ]
+  caught = [
+    r for r in observable
+    if r.status not in PASS_STATUSES and r.status != "inconclusive"
+  ]
+  murky = [r for r in observable if r.status == "inconclusive"]
+  survived = [r for r in observable if r.status in PASS_STATUSES]
+
+  refused_note = ""
+  if refused:
+    refused_note = (
+      f" {len(refused)} further scenario(s) could not be built at all "
+      f"({', '.join(r.scenario.id for r in refused)})."
+    )
+
   if caught:
     names = ", ".join(f"{r.scenario.id}={r.status}" for r in caught)
     return BundleMutantResult(
       mutation=mutation, status="detected", results=results,
-      detail=f"{len(caught)}/{len(live)} live scenario(s) went red: "
-             f"{names}",
+      detail=(
+        f"{len(caught)}/{len(live)} live scenario(s) went red: "
+        f"{names}.{refused_note}"
+      ),
     )
   if murky:
     names = ", ".join(r.scenario.id for r in murky)
@@ -1153,15 +1574,45 @@ def classify_mutant(
         f"{len(murky)} live scenario(s) stopped asserting anything "
         f"under this mutant ({names}). Something changed, but not the "
         "property the scenario exists to check — fix the scenario "
-        "before reading this as either answer."
+        f"before reading this as either answer.{refused_note}"
+      ),
+    )
+  if survived:
+    names = ", ".join(r.scenario.id for r in survived)
+    return BundleMutantResult(
+      mutation=mutation, status="undetected", results=results,
+      detail=(
+        f"{len(survived)} live scenario(s) built a CHANGED artifact "
+        f"under this mutant and still passed ({names}). The bundle "
+        "oracle cannot see this defect; that is a gap in the "
+        f"scenarios, and it is a result, not a pass.{refused_note}"
+      ),
+    )
+  if refused:
+    reason = refused[0].build_output.strip().splitlines()
+    why = reason[-1].strip() if reason else "no diagnostic captured"
+    return BundleMutantResult(
+      mutation=mutation, status="unrepresentable", results=results,
+      detail=(
+        f"the anchor matched and the mutant compiler ran, and the "
+        f"PRODUCT refused to emit the bundle for every live scenario "
+        f"that could observe this defect "
+        f"({', '.join(r.scenario.id for r in refused)}). "
+        f"The build now rejects it: {why} "
+        "This defect has become unrepresentable, which is a product "
+        "improvement that obsoleted a positive control — it is NOT a "
+        "detection and NOT a miss. Retire this mutation or re-aim it, "
+        "and check the catalogue still has something it CAN plant."
       ),
     )
   return BundleMutantResult(
-    mutation=mutation, status="undetected", results=results,
+    mutation=mutation, status="no_effect", results=results,
     detail=(
-      f"all {len(live)} live scenario(s) still passed. The bundle "
-      "oracle cannot see this defect; that is a gap in the scenarios, "
-      "and it is a result, not a pass."
+      f"all {len(live)} live scenario(s) emitted an artifact "
+      "byte-identical to the unmutated compiler's, so this mutation is "
+      "an equivalent program for every bundle here. Nothing was "
+      "measured and nothing could have been: give it a scenario whose "
+      "artifact it changes, or retire it."
     ),
   )
 
@@ -1173,12 +1624,18 @@ def run_mutation(
   *,
   scenarios: tuple[Scenario, ...] = SCENARIOS,
   timeout: float = 120.0,
+  baseline_digests: dict[str, str] | None = None,
 ) -> BundleMutantResult:
   """Plant one defect in a copy of the compiler and re-run the bundle.
 
   `package_dir` is the importable `fwl` package directory; it is
   copied, never edited. The compiler under measurement is never
   modified in place.
+
+  `baseline_digests` maps scenario id to the UNMUTATED compiler's
+  artifact digest. Pass it: without it a mutation that changes nothing
+  in these bundles is indistinguishable from one the scenarios watched
+  and missed. `baseline_bundle_digests` computes it.
   """
   # Imported here: engine imports the oracles package, and bundle.py
   # is deliberately importable without it (a bundle check needs
@@ -1198,4 +1655,34 @@ def run_mutation(
     results = run_scenarios(
       str(shim), scenarios, with_control=False, timeout=timeout
     )
-  return classify_mutant(mutation, results)
+  return classify_mutant(mutation, results, baseline_digests)
+
+
+def baseline_bundle_digests(
+  fwl_bin: str,
+  scenarios: tuple[Scenario, ...] = SCENARIOS,
+  *,
+  timeout: float = 120.0,
+) -> dict[str, str]:
+  """Digest each scenario's bundle as the unmutated compiler emits it.
+
+  Compile only — no load, no privilege — so it is cheap enough to run
+  once per mutation sweep. A scenario the baseline compiler itself
+  cannot build gets no entry, which means no mutant can be called inert
+  on it: the missing baseline weakens the classification rather than
+  silently deciding it.
+  """
+  out: dict[str, str] = {}
+  for scn in scenarios:
+    with tempfile.TemporaryDirectory(prefix="hone-bundle-base-") as tmp:
+      work = Path(tmp)
+      try:
+        zones = emit_bundle(fwl_bin, scn.policy, work, timeout)
+      except BundleUnavailable:
+        continue
+      sources = {
+        zone: (work / f"{zone}.bpf.c").read_text(encoding="utf-8")
+        for zone in zones
+      }
+    out[scn.id] = sources_digest(sources)
+  return out
