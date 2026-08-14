@@ -60,12 +60,21 @@ ProtectHome=false
 PrivateTmp=true
 ReadWritePaths=/opt/f-knowlege-base /var/log/f-hone /tmp /var/tmp
 
-# Time bound. MEASURED, not guessed: on deb-02 (4 vCPU) one cycle
-# is selftest ~40m (27 runs of a 1276-case corpus) + branch
-# coverage ~10m + ~5,100 fuzz candidates ~13m + regress/bundle ~2m
-# + a hunt of 10-20m, so 75-90 minutes. The old 20m ceiling
-# SIGTERMed every tick before the hunt step ran, which is not a
-# problem being caught — it is a soak that never completes a cycle
-# and reports a truncated one. 3h leaves headroom for a slower host
-# and still fails loudly on a genuinely stuck tick.
+# Time bound. MEASURED, not guessed. Re-measured 2026-08-14 on
+# deb-02 (4 vCPU), one cycle end to end, uncontended:
+#   regress    15s     540/545, 5 red by declaration
+#   selftest   1300s   26 mutations x 1434 cases
+#   bundle     2s      3 scenarios + 2 mutations
+#   coverage   96s     1434 cases, parity 1273/1273
+#   fuzz       ~214s   12 strategies, ~5,100 candidates
+#   hunt       0s      cannot start on this host (no credential)
+#   TOTAL      27m
+# With a working hunt add 10-20m, so 40-50m. The earlier 75-90m
+# figure came from measuring the steps SEPARATELY before the cycle
+# had ever been run end to end; the selftest is faster than that
+# estimate. 3h still leaves headroom for a slower host or a bigger
+# corpus and still fails loudly on a genuinely stuck tick. The old
+# 20m ceiling SIGTERMed every tick before the hunt step ran, which
+# is not a problem being caught — it is a soak that never completes
+# a cycle and reports a truncated one.
 TimeoutStartSec=3h
