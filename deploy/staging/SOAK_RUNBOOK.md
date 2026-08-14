@@ -1,8 +1,6 @@
 # Soak Runbook — split topology
 
-One-page operator checklist. **Read the topology section first — the
-soak no longer runs entirely on the VM, and the steps below are in a
-different order than they used to be.**
+One-page operator checklist. **Read the topology section first — the soak no longer runs entirely on the VM, and the steps below are in a different order than they used to be.**
 
 ## 0. The topology, and why it is split
 
@@ -13,34 +11,15 @@ A cycle needs two things that are not on the same machine:
 | root + a working `BPF_PROG_RUN` | the VM (deb-02) | regress, selftest, bundle, coverage, fuzz |
 | a credential the `claude` CLI accepts | the operator's workstation | hunt |
 
-The old arrangement put a systemd timer **inside** the VM and ran
-every step there. That is exactly why it wanted an `ANTHROPIC_API_KEY`
-on the VM — and there is none to give: the hunt uses the operator's
-subscription. Copying `~/.claude/.credentials.json` to the VM is not a
-substitute. It is an OAuth token on a refresh cycle, so it goes stale
-mid-weekend and the hunts resume failing with a *less* obvious error
-than the current one.
+The old arrangement put a systemd timer **inside** the VM and ran every step there. That is exactly why it wanted an `ANTHROPIC_API_KEY` on the VM — and there is none to give: the hunt uses the operator's subscription. Copying `~/.claude/.credentials.json` to the VM is not a substitute. It is an OAuth token on a refresh cycle, so it goes stale mid-weekend and the hunts resume failing with a *less* obvious error than the current one.
 
-So the soak matches what `takt` already does
-(`takt/lib/agent_runner.py` runs agents as local subprocesses and
-reaches VMs by `ssh`): **the driver runs on the workstation, the
-privileged steps run on the VM over ssh, and the hunt runs where the
-credential already is. The Claude process never runs on a VM.**
+So the soak matches what `takt` already does (`takt/lib/agent_runner.py` runs agents as local subprocesses and reaches VMs by `ssh`): **the driver runs on the workstation, the privileged steps run on the VM over ssh, and the hunt runs where the credential already is. The Claude process never runs on a VM.**
 
-What this costs, stated plainly: **the driver now depends on the
-workstation staying up.** If it sleeps, reboots, or loses the network
-mid-run, that tick produces nothing at all — no journal entry, no
-cycle record, nothing to grep. That is why `hone soak-report` counts
-the cycles the cadence implies and prints `NO CYCLE STARTED during
-...` windows. A short weekend is reported, not left to be noticed. See
-§6.
+What this costs, stated plainly: **the driver now depends on the workstation staying up.** If it sleeps, reboots, or loses the network mid-run, that tick produces nothing at all — no journal entry, no cycle record, nothing to grep. That is why `hone soak-report` counts the cycles the cadence implies and prints `NO CYCLE STARTED during ...` windows. A short weekend is reported, not left to be noticed. See §6.
 
 ## 1. The oracle host (VM): stage repos, install nothing
 
-The VM needs the three repos and a venv. **It gets no timer and no
-service any more** — `deploy/staging/hone-soak.service` and
-`.timer` were deleted with the old topology, and installing them would
-put the hunt back on a machine that cannot authenticate.
+The VM needs the three repos and a venv. **It gets no timer and no service any more** — `deploy/staging/hone-soak.service` and `.timer` were deleted with the old topology, and installing them would put the hunt back on a machine that cannot authenticate.
 
 ```sh
 takt target claim deb-02 hone
@@ -84,13 +63,7 @@ ssh worker@10.101.0.100 \
      --state-dir /var/log/f-hone/soak' | tail -1
 ```
 
-One `HONE_STEP_JSON {...}` line with `"status": "ok"` is the whole
-contract. **A step that ran and FAILED also prints its JSON and exits
-0** — that is a measurement with a bad result. Only a step that could
-not run at all prints nothing, and the driver treats silence as "the
-far side never answered" and aborts the cycle. Do not "fix" that by
-making failures exit non-zero: it would make a real red result
-indistinguishable from an unreachable host.
+One `HONE_STEP_JSON {...}` line with `"status": "ok"` is the whole contract. **A step that ran and FAILED also prints its JSON and exits 0** — that is a measurement with a bad result. Only a step that could not run at all prints nothing, and the driver treats silence as "the far side never answered" and aborts the cycle. Do not "fix" that by making failures exit non-zero: it would make a real red result indistinguishable from an unreachable host.
 
 ## 2. The daemon on the VM (unchanged)
 
@@ -110,37 +83,21 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fd.service
 ```
 
-The first journal line should read `[INFO] Loaded BPF object from
-/usr/share/f/compiled/current/main.bpf.o`. If it names
-`/usr/lib/f/fw.bpf.o` or a v0.1 fall-back the symlink is broken —
-`chown -R fd:fd /usr/share/f/compiled` and restart.
+The first journal line should read `[INFO] Loaded BPF object from /usr/share/f/compiled/current/main.bpf.o`. If it names `/usr/lib/f/fw.bpf.o` or a v0.1 fall-back the symlink is broken — `chown -R fd:fd /usr/share/f/compiled` and restart.
 
 ## 3. The driver (workstation)
 
-Log the `claude` CLI in **as the user the timer will run as, with the
-HOME that user's units get**, and confirm it:
+Log the `claude` CLI in **as the user the timer will run as, with the HOME that user's units get**, and confirm it:
 
 ```sh
 env HOME="$HOME" claude -p 'reply with exactly: OK' | head -1
 ```
 
-Anything other than `OK` means every hunt fails, all weekend, while
-every other step prints green.
+Anything other than `OK` means every hunt fails, all weekend, while every other step prints green.
 
-**Check the HOME, not just the login.** A systemd user unit runs with
-`%h` — the account's real home — which is not necessarily the home an
-interactive shell or a tooling wrapper is using. Measured while
-building this topology: `~karl/.claude/.credentials.json` existed and
-the static capability check answered `hunt OK`, while `claude -p`
-under that HOME answered `401 OAuth access token has expired`. A
-stored OAuth token is on a refresh cycle; from the filesystem an
-expired one is indistinguishable from a live one.
+**Check the HOME, not just the login.** A systemd user unit runs with `%h` — the account's real home — which is not necessarily the home an interactive shell or a tooling wrapper is using. Measured while building this topology: `~karl/.claude/.credentials.json` existed and the static capability check answered `hunt OK`, while `claude -p` under that HOME answered `401 OAuth access token has expired`. A stored OAuth token is on a refresh cycle; from the filesystem an expired one is indistinguishable from a live one.
 
-That is why the preflight now *probes* rather than stats: it runs one
-`claude -p` per cycle and reports `HUNT CANNOT RUN` when the answer is
-an auth error. If you see that, run `claude` once interactively as
-this user to re-authenticate — the token then refreshes itself for as
-long as the soak keeps using it.
+That is why the preflight now *probes* rather than stats: it runs one `claude -p` per cycle and reports `HUNT CANNOT RUN` when the answer is an auth error. If you see that, run `claude` once interactively as this user to re-authenticate — the token then refreshes itself for as long as the soak keeps using it.
 
 Install the user units:
 
@@ -160,14 +117,9 @@ loginctl enable-linger "$USER"
 loginctl show-user "$USER" -p Linger        # Linger=yes
 ```
 
-Overrides go in `~/.config/hone-soak.env` (the unit reads it,
-`EnvironmentFile=-`). The defaults are in the unit; the ones worth
-knowing are `HONE_ROOT`, `HONE_REMOTE`, `HONE_STATE_DIR` and
-`HONE_BUDGET_USD`.
+Overrides go in `~/.config/hone-soak.env` (the unit reads it, `EnvironmentFile=-`). The defaults are in the unit; the ones worth knowing are `HONE_ROOT`, `HONE_REMOTE`, `HONE_STATE_DIR` and `HONE_BUDGET_USD`.
 
-The driver reaches the VM with the operator's own ssh agent/keys —
-`BatchMode=yes`, so a host that would prompt is reported as
-unreachable in seconds rather than hanging the tick. Check it first:
+The driver reaches the VM with the operator's own ssh agent/keys — `BatchMode=yes`, so a host that would prompt is reported as unreachable in seconds rather than hanging the tick. Check it first:
 
 ```sh
 ssh -o BatchMode=yes worker@10.101.0.100 true && echo reachable
@@ -175,8 +127,7 @@ ssh -o BatchMode=yes worker@10.101.0.100 true && echo reachable
 
 ## 4. Arm it
 
-**Cut over at a cycle boundary.** If the old VM timer is still armed,
-stop it *between* ticks, never mid-cycle:
+**Cut over at a cycle boundary.** If the old VM timer is still armed, stop it *between* ticks, never mid-cycle:
 
 ```sh
 ssh worker@10.101.0.100 'systemctl list-timers hone-soak.timer'   # when
@@ -195,77 +146,31 @@ journalctl --user -u hone-soak.service -f
 
 ## 4b. Confirm the run is measuring something
 
-Five lines of the first tick decide whether the rest of the weekend
-means anything. Read them before walking away.
+Five lines of the first tick decide whether the rest of the weekend means anything. Read them before walking away.
 
-- `preflight ok  remote worker@…:/opt/f-hone reachable, sudo uid=0;
-  bpf oracle OK (uid=0); hunt OK (…)` — three claims in one line, and
-  each has failed at least once:
-  - **remote unreachable** aborts the cycle. Nothing was measured. It
-    is reported as an abort, never as a pass.
-  - **bpf oracle unavailable** aborts too. BPF_PROG_RUN needs root
-    there, and a skipped oracle does not fail a case — a soak without
-    it compares one oracle against itself and prints a wall of green.
-  - **`HUNT CANNOT RUN — …`** does *not* abort. The other steps are
-    real measurements without it. But half of cycles draw `--focus
-    daemon-wiring`, and one $3.16 run of that focus produced three
-    confirmed findings against zero compiler bugs from ~3,400 fuzz
-    candidates. This is now a fact about **this machine**, not the VM,
-    and it is a PROBED fact: the preflight runs one `claude -p` rather
-    than checking that a credentials file exists. A line reading
-    `hunt OK (…, … answered)` means the CLI replied this cycle.
+- `preflight ok remote worker@…:/opt/f-hone reachable, sudo uid=0; bpf oracle OK (uid=0); hunt OK (…)` — three claims in one line, and each has failed at least once:
+  - **remote unreachable** aborts the cycle. Nothing was measured. It is reported as an abort, never as a pass.
+  - **bpf oracle unavailable** aborts too. BPF_PROG_RUN needs root there, and a skipped oracle does not fail a case — a soak without it compares one oracle against itself and prints a wall of green.
+  - **`HUNT CANNOT RUN — …`** does *not* abort. The other steps are real measurements without it. But half of cycles draw `--focus daemon-wiring`, and one $3.16 run of that focus produced three confirmed findings against zero compiler bugs from ~3,400 fuzz candidates. This is now a fact about **this machine**, not the VM, and it is a PROBED fact: the preflight runs one `claude -p` rather than checking that a credentials file exists. A line reading `hunt OK (…, … answered)` means the CLI replied this cycle.
 
-  One thing this line does NOT claim: the hunt runs on the
-  workstation, where `kernel.unprivileged_bpf_disabled` blocks
-  `BPF_PROG_RUN`, so the agent is told up front that it cannot observe
-  interpreter-vs-bpf divergence in that session and must not read a
-  single-oracle pass as clean. That is a real narrowing versus a hunt
-  with root — and it is measured against a hunt that could not start
-  at all, which is what the previous topology had.
-- `selftest ok  detection N/M over K cases` — the cycle's licence to
-  report green. If planted defects survived, every other green step
-  this weekend is unproven.
-- `bundle ok  S/S scenario(s) passing, detection N/M representable,
-  catalogue C, U unrepresentable` — read the denominator, not the
-  rate. `unrepresentable` means the compiler now REFUSES to build that
-  planted defect: a product improvement that obsoleted a positive
-  control, counted apart from both detected and undetected. What
-  matters is that `M` is not zero. A catalogue in which nothing can
-  still be planted has no positive control at all, its scenarios would
-  print the same green against a broken compiler, and the step goes
-  red saying `NO LIVE POSITIVE CONTROL`.
-- `regress ok  N/M passed; K red by declaration` — the knowledge-base
-  corpus is an evidence store, not a passing suite; reproducers for
-  open findings are declared in its `KNOWN_RED` and excluded from the
-  verdict. A declared case that **starts passing** fails this step as
-  stale, because a cured bug whose entry stays behind excuses the next
-  real failure.
-- `coverage ok  N branch outcome(s) never taken; …; delta D` — the
-  only number in a cycle that can move.
+  One thing this line does NOT claim: the hunt runs on the workstation, where `kernel.unprivileged_bpf_disabled` blocks `BPF_PROG_RUN`, so the agent is told up front that it cannot observe interpreter-vs-bpf divergence in that session and must not read a single-oracle pass as clean. That is a real narrowing versus a hunt with root — and it is measured against a hunt that could not start at all, which is what the previous topology had.
+- `selftest ok detection N/M over K cases` — the cycle's licence to report green. If planted defects survived, every other green step this weekend is unproven.
+- `bundle ok S/S scenario(s) passing, detection N/M representable, catalogue C, U unrepresentable` — read the denominator, not the rate. `unrepresentable` means the compiler now REFUSES to build that planted defect: a product improvement that obsoleted a positive control, counted apart from both detected and undetected. What matters is that `M` is not zero. A catalogue in which nothing can still be planted has no positive control at all, its scenarios would print the same green against a broken compiler, and the step goes red saying `NO LIVE POSITIVE CONTROL`.
+- `regress ok N/M passed; K red by declaration` — the knowledge-base corpus is an evidence store, not a passing suite; reproducers for open findings are declared in its `KNOWN_RED` and excluded from the verdict. A declared case that **starts passing** fails this step as stale, because a cured bug whose entry stays behind excuses the next real failure.
+- `coverage ok N branch outcome(s) never taken; …; delta D` — the only number in a cycle that can move.
 
-  **Expect `delta 0` from cycle two onward, and do not read it as a
-  malfunction.** Everything reachable at `if`-statement resolution is
-  covered; the outcomes that remain are unreachable by construction.
-  That is the signal that operand-level (`&&`/`||`) coverage is the
-  next increment.
+  **Expect `delta 0` from cycle two onward, and do not read it as a malfunction.** Everything reachable at `if`-statement resolution is covered; the outcomes that remain are unreachable by construction. That is the signal that operand-level (`&&`/`||`) coverage is the next increment.
 
-Near-certain green, and NOT news when they are: every `fuzz:*` step
-(~5,100 deterministic candidates over 12 strategies, regenerating the
-same space each cycle; ~3,400 of them over months produced zero
-compiler bugs). A finding from `hunt`, especially under
-`daemon-wiring`, IS news.
+Near-certain green, and NOT news when they are: every `fuzz:*` step (~5,100 deterministic candidates over 12 strategies, regenerating the same space each cycle; ~3,400 of them over months produced zero compiler bugs). A finding from `hunt`, especially under `daemon-wiring`, IS news.
 
 ## 5. The first-hour watch (VM)
 
-- `journalctl -u fd.service -f` — no `WARN`/`ERROR`, no verifier
-  rejections.
+- `journalctl -u fd.service -f` — no `WARN`/`ERROR`, no verifier rejections.
 - `dmesg -wH` — no BPF prog warnings.
 - `bpftool prog show` — `fwl_prog` attached on eth0.
-- `bpftool map dump pinned /sys/fs/bpf/f/__rate_limit_overflow` — 0
-  unless the soak is intentionally driving the bucket cap.
+- `bpftool map dump pinned /sys/fs/bpf/f/__rate_limit_overflow` — 0 unless the soak is intentionally driving the bucket cap.
 
-If any fail, capture and stop `fd` before investigating. A failed soak
-is not "let it run anyway".
+If any fail, capture and stop `fd` before investigating. A failed soak is not "let it run anyway".
 
 ```sh
 sudo journalctl -u fd.service --since '-1h' > /tmp/soak-fd-$(date -u +%Y%m%dT%H%M%SZ).log
@@ -281,30 +186,13 @@ sudo dmesg -T --since '-1h' > /tmp/soak-dmesg-$(date -u +%Y%m%dT%H%M%SZ).log
     --day $(date -u +%F)
 ```
 
-`--day` defaults to YESTERDAY, which is what the mailer wants and not
-what a mid-run operator wants.
+`--day` defaults to YESTERDAY, which is what the mailer wants and not what a mid-run operator wants.
 
 Three things to read, in order of severity:
 
-1. **`NO CYCLE STARTED during …`** — the new one, and the cost of
-   moving the driver off the VM. The workstation writes nothing when
-   it is asleep, rebooting, or off the network, so a weekend that ran
-   six hours would otherwise look exactly like a weekend that ran
-   quietly for forty-eight. The digest compares the cycles it has
-   against the cadence recorded with them and names the windows with
-   none. `Persistent=false` on the timer means missed ticks are NOT
-   caught up — deliberately, so a wake-up does not spend the day's
-   hunt budget in ten minutes — so a gap is permanent and the report
-   is the only record of it. Check `systemctl --user list-timers
-   hone-soak` and `loginctl show-user $USER -p Linger`.
-2. **`ABORTED`** — the cycle measured nothing. Either the VM was
-   unreachable or its oracle preflight refused. The failed-steps list
-   says which.
-3. **A failed `hunt` step with a credential message is not a
-   transient.** It repeats every tick until fixed, and it removes the
-   highest-yield instrument while everything else stays green. Since
-   the split, the fix is on THIS machine: `claude` login, or
-   `ANTHROPIC_API_KEY` in `~/.config/hone-soak.env`.
+1. **`NO CYCLE STARTED during …`** — the new one, and the cost of moving the driver off the VM. The workstation writes nothing when it is asleep, rebooting, or off the network, so a weekend that ran six hours would otherwise look exactly like a weekend that ran quietly for forty-eight. The digest compares the cycles it has against the cadence recorded with them and names the windows with none. `Persistent=false` on the timer means missed ticks are NOT caught up — deliberately, so a wake-up does not spend the day's hunt budget in ten minutes — so a gap is permanent and the report is the only record of it. Check `systemctl --user list-timers hone-soak` and `loginctl show-user $USER -p Linger`.
+2. **`ABORTED`** — the cycle measured nothing. Either the VM was unreachable or its oracle preflight refused. The failed-steps list says which.
+3. **A failed `hunt` step with a credential message is not a transient.** It repeats every tick until fixed, and it removes the highest-yield instrument while everything else stays green. Since the split, the fix is on THIS machine: `claude` login, or `ANTHROPIC_API_KEY` in `~/.config/hone-soak.env`.
 
 Raw state:
 
@@ -315,16 +203,9 @@ cat     ~/.local/state/hone-soak/$(date -u +%F)/spend.json
 cat     ~/.local/state/hone-soak/branch_coverage.json
 ```
 
-All four live on the **workstation** now. Cycle-spanning state has to:
-it must survive the VM being reinstalled, and it must be the same
-history whichever box the steps ran on. A remote step measures and
-returns a number; it never owns the history that number is compared
-against.
+All four live on the **workstation** now. Cycle-spanning state has to: it must survive the VM being reinstalled, and it must be the same history whichever box the steps ran on. A remote step measures and returns a number; it never owns the history that number is compared against.
 
-Findings a remote fuzz step writes are carried back into the
-workstation's knowledge base in the step's payload, and a step that
-could not carry one back goes **red** — losing the one artifact a soak
-exists to produce is not a footnote.
+Findings a remote fuzz step writes are carried back into the workstation's knowledge base in the step's payload, and a step that could not carry one back goes **red** — losing the one artifact a soak exists to produce is not a footnote.
 
 ## 7. Closing the soak
 
@@ -336,8 +217,7 @@ ssh worker@10.101.0.100 'sudo journalctl -u fd.service --since "-48h"' \
 ls -R ~/.local/state/hone-soak/
 ```
 
-Append the result to `f/docs/RELEASE_v0.2.md`'s Verification section,
-run `hone abstract` once more, and release the VM:
+Append the result to `f/docs/RELEASE_v0.2.md`'s Verification section, run `hone abstract` once more, and release the VM:
 
 ```sh
 takt target release deb-02
