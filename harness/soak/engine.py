@@ -158,6 +158,11 @@ class SoakConfig:
   # each cycle so the digest can tell "the host was asleep" from "the
   # soak was running and found nothing" — see `report.build_digest`.
   cadence_minutes: int = 90
+  # HOME the `claude` CLI runs under, selecting which subscription's
+  # credential store it reads. None means "inherit". See
+  # `CLAUDE_HOME_ENV`: the operator's `claude1` is a shell alias that
+  # sets HOME, and a systemd unit has no aliases.
+  claude_home: str | None = None
 
 
 @dataclass
@@ -239,6 +244,47 @@ def preflight_oracles(fwl_bin: str, timeout: float = 120.0) -> str:
   )
 
 
+# Which credential store the `claude` CLI reads, as a HOME.
+#
+# The operator keeps several subscriptions in isolated homes and
+# selects between them with a shell alias (`~/.zshrc:92`):
+#
+#     alias claude1='HOME=$HOME/claude-work claude'
+#     alias claude2='HOME=$HOME/claude-private claude'
+#
+# There is no `claude1` binary. It is the same
+# `~/.local/bin/claude` pointed at a different `~/.claude/`, and the
+# selection is INVISIBLE to anything that is not an interactive zsh —
+# which a systemd user unit is not. So the harness cannot discover
+# it; it has to be told, and the unit is what tells it.
+#
+# Getting this wrong is not a loud failure. All three stores contain
+# a `.credentials.json`, so every file-existence check passes against
+# every one of them; two of the three are two months expired. That is
+# this round's own defect with a second account attached.
+CLAUDE_HOME_ENV = "HONE_CLAUDE_HOME"
+
+
+def resolve_claude_home(explicit: str | Path | None = None) -> str | None:
+  """The HOME to run the `claude` CLI under, or None for inherited.
+
+  None is the honest default: with nothing configured, the CLI reads
+  whatever `$HOME` the process has, which is what it did before this
+  existed. Guessing a sibling directory would pick an account by
+  accident, and picking the wrong account is exactly the failure this
+  function exists to make impossible.
+  """
+  if explicit:
+    return str(explicit)
+  value = os.environ.get(CLAUDE_HOME_ENV)
+  return value or None
+
+
+def _claude_env(claude_home: str | None) -> dict[str, str]:
+  """Environment overrides for a `claude` subprocess."""
+  return {"HOME": claude_home} if claude_home else {}
+
+
 # What the CLI says when its stored OAuth token has aged out. Matched
 # case-insensitively; the point is to name the fix, and the fix for an
 # expired token is different from the fix for no token at all.
@@ -252,7 +298,7 @@ _EXPIRED_MARKERS = (
 
 
 def hunt_credential_probe(
-  cli: str, timeout: float = 90.0
+  cli: str, timeout: float = 90.0, claude_home: str | None = None,
 ) -> tuple[bool, str]:
   """Ask the CLI whether its credential still WORKS, not just exists.
 
@@ -272,14 +318,20 @@ def hunt_credential_probe(
   One round trip and a handful of output tokens, once per cycle,
   against a 40-50 minute cycle whose most productive step this gates.
 
+  **It must probe the same HOME the hunt will run under.** A probe of
+  a different account is a correct answer to a question nobody asked,
+  and it is how this check first reported an expired token for a
+  subscription the soak never uses.
+
   Returns:
     (True, description) when the CLI answered, else (False, what it
     said and what to do about it).
   """
+  env = {**os.environ, **_claude_env(claude_home)}
   try:
     proc = subprocess.run(
       [cli, "-p", "reply with exactly: OK"],
-      capture_output=True, text=True, timeout=timeout,
+      capture_output=True, text=True, timeout=timeout, env=env,
     )
   except subprocess.TimeoutExpired:
     return False, (
@@ -292,19 +344,28 @@ def hunt_credential_probe(
   blob = f"{proc.stdout}\n{proc.stderr}".lower()
   hit = next((m for m in _EXPIRED_MARKERS if m in blob), "")
   if hit or proc.returncode != 0:
+    where = claude_home or os.environ.get("HOME", "?")
     return False, (
       f"the `claude` CLI answered `"
-      f"{(proc.stdout or proc.stderr).strip()[:160]}`. The stored "
-      "credential exists but does NOT work — an OAuth token on a "
-      "refresh cycle looks identical from the filesystem whether it "
-      "is live or expired. Fix: run `claude` once interactively as "
-      "the user this driver runs as (check HOME — a systemd user "
-      "unit gets %h, which may not be the home you logged in from)."
+      f"{(proc.stdout or proc.stderr).strip()[:160]}` with "
+      f"HOME={where}. The stored credential exists but does NOT "
+      "work — an OAuth token on a refresh cycle looks identical from "
+      "the filesystem whether it is live or expired. **Check WHICH "
+      "account this is before re-authenticating.** The operator keeps "
+      "one subscription per isolated HOME and selects between them "
+      "with a shell alias (`~/.zshrc:92`, `claude1` = "
+      "`HOME=$HOME/claude-work claude`); every one of those homes has "
+      f"a `.credentials.json`, so a stale one at {where} says nothing "
+      "about the others. Fix: point "
+      f"{CLAUDE_HOME_ENV} at the right home, or re-authenticate that "
+      f"account with `HOME={where} claude`."
     )
   return True, "credential answered"
 
 
-def hunt_capability(probe: bool = False) -> tuple[bool, str]:
+def hunt_capability(
+  probe: bool = False, claude_home: str | Path | None = None,
+) -> tuple[bool, str]:
   """Can the agentic hunt start on this host at all?
 
   Called on the machine the hunt RUNS on, which since the topology
@@ -317,11 +378,21 @@ def hunt_capability(probe: bool = False) -> tuple[bool, str]:
   cycle, so it would go stale mid-weekend and the hunts would resume
   failing with a less obvious error than the one they fail with now.
 
-  Three things have to be true, and each one fails differently:
+  Four things have to be true, and each one fails differently:
 
     1. `claude_agent_sdk` is importable;
     2. the `claude` CLI the SDK spawns is on PATH and runs;
-    3. that CLI has a credential source.
+    3. it is pointed at the RIGHT credential store — see
+       `CLAUDE_HOME_ENV`, because the operator selects between
+       subscriptions with a HOME, and an interactive-shell alias is
+       invisible to a systemd user unit;
+    4. that store's credential still works.
+
+  (3) is not hypothetical and (4) does not catch it. All three of
+  this operator's homes hold a `.credentials.json`; two are two
+  months expired. Probing the wrong one answers correctly and
+  usefully about an account the soak never touches, and the
+  diagnosis then sends someone to re-authenticate it.
 
   Without this the third failure arrives as
   `ProcessError: Command failed with exit code 1`, from inside the
@@ -353,7 +424,11 @@ def hunt_capability(probe: bool = False) -> tuple[bool, str]:
     probe: also ask the CLI whether its credential still works. Costs
       one round trip; buys the difference between "a token file is
       there" and "the hunt will run".
+    claude_home: HOME to resolve the credential store under, so the
+      check and the hunt look at the SAME account. Defaults to
+      `$HONE_CLAUDE_HOME`, then to the inherited HOME.
   """
+  home_override = resolve_claude_home(claude_home)
   try:
     import claude_agent_sdk  # noqa: F401
   except ImportError as exc:
@@ -369,7 +444,9 @@ def hunt_capability(probe: bool = False) -> tuple[bool, str]:
       "hunt by spawning it, so the SDK alone is not enough. Fix: "
       "npm install -g @anthropic-ai/claude-code"
     )
-  home = Path(os.path.expanduser("~"))
+  # The store the CLI will actually read, which is the one the hunt
+  # will read, because both are given the same HOME.
+  home = Path(home_override or os.path.expanduser("~"))
   sources = []
   if os.environ.get("ANTHROPIC_API_KEY"):
     sources.append("ANTHROPIC_API_KEY")
@@ -377,31 +454,38 @@ def hunt_capability(probe: bool = False) -> tuple[bool, str]:
     sources.append("CLAUDE_CODE_OAUTH_TOKEN")
   if (home / ".claude" / ".credentials.json").exists():
     sources.append(f"{home}/.claude/.credentials.json")
+  where = (
+    f"HOME={home} (from {CLAUDE_HOME_ENV})" if home_override
+    else f"HOME={home} (inherited)"
+  )
   if not sources:
     return False, (
-      f"the `claude` CLI at {cli} has no credential source for this "
-      f"user (uid={os.geteuid()}, HOME={home}): no "
-      "ANTHROPIC_API_KEY, no CLAUDE_CODE_OAUTH_TOKEN, and no "
-      f"{home}/.claude/.credentials.json. Every hunt this cycle and "
-      "every cycle after it will fail, and HALF of them are the "
-      "daemon-wiring hunts that are this soak's highest-yield step. "
-      "The hunt runs on the DRIVER's host, so this is the machine "
-      "that needs the credential — not the oracle VM. Fix: run "
-      "`claude` once as this user to log in (a subscription login is "
-      "what the driver-on-the-host topology exists to use), or put "
-      "ANTHROPIC_API_KEY in ~/.config/hone-soak.env, which the user "
-      "unit reads."
+      f"the `claude` CLI at {cli} has no credential source under "
+      f"{where}: no ANTHROPIC_API_KEY, no CLAUDE_CODE_OAUTH_TOKEN, "
+      f"and no {home}/.claude/.credentials.json. Every hunt this "
+      "cycle and every cycle after it will fail, and HALF of them "
+      "are the daemon-wiring hunts that are this soak's "
+      "highest-yield step. The hunt runs on the DRIVER's host, so "
+      "this is the machine that needs the credential — not the "
+      "oracle VM.\n"
+      "Fix, and CHECK WHICH ACCOUNT FIRST: this operator keeps one "
+      "subscription per isolated HOME, selected by a shell alias "
+      "(`~/.zshrc:92`, `claude1` = `HOME=$HOME/claude-work claude`). "
+      "That alias does not exist in a systemd unit, so the home has "
+      f"to be named explicitly — set {CLAUDE_HOME_ENV} in "
+      "~/.config/hone-soak.env or in the unit. Only if the right "
+      "home genuinely has no credential is logging in the answer."
     )
   if probe:
-    live, why = hunt_credential_probe(cli)
+    live, why = hunt_credential_probe(cli, claude_home=home_override)
     if not live:
       return False, (
         f"the credential at {sources[0]} does not work: {why}"
       )
-    return True, f"hunt OK ({cli}, {sources[0]} answered)"
+    return True, f"hunt OK ({cli}, {where}, {sources[0]} answered)"
   return True, (
-    f"hunt OK ({cli}, credentials via {sources[0]} — UNPROBED, file "
-    "presence only)"
+    f"hunt OK ({cli}, {where}, credentials via {sources[0]} — "
+    "UNPROBED, file presence only)"
   )
 
 
@@ -583,7 +667,9 @@ def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
   # does not abort the cycle — the other steps are real measurements
   # without it — but a cycle that cannot hunt is a degraded cycle and
   # must say so before anyone walks away from it.
-  hunt_ok, hunt_detail = hunt_capability(probe=True)
+  hunt_ok, hunt_detail = hunt_capability(
+    probe=True, claude_home=cfg.claude_home
+  )
   if not hunt_ok:
     detail += f"; HUNT CANNOT RUN — {hunt_detail}"
   else:
@@ -1204,7 +1290,7 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
     # host raises `ProcessError: Command failed with exit code 1` from
     # inside the transport, which is loud, correctly counted as a
     # failure, and completely undiagnostic.
-    can_hunt, why = hunt_capability()
+    can_hunt, why = hunt_capability(claude_home=cfg.claude_home)
     if not can_hunt:
       return StepResult(name="hunt", status="failed", detail=why)
     spent = _read_spend(cfg)
@@ -1226,6 +1312,12 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
       model=cfg.model,
       solr_url=None,
       focus=focus,
+      # The same HOME the preflight probed. Passing it explicitly
+      # rather than mutating this process's environment: the driver
+      # resolves the kb, the state dir and the ssh key from paths of
+      # its own, and moving HOME under it to select a subscription
+      # would be a very quiet way to change all of them.
+      claude_home=resolve_claude_home(cfg.claude_home),
     ))
     _write_spend(cfg, spent + float(result.total_cost_usd))
     detail = (

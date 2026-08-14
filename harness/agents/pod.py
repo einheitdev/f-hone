@@ -368,8 +368,20 @@ async def hunt(
   solr_url: str | None = None,
   context_rows: int = 20,
   focus: str | None = None,
+  claude_home: str | None = None,
 ) -> HuntResult:
   """Run one hunt session, streaming Claude's turns to stdout.
+
+  `claude_home` sets HOME for the CLI subprocess the SDK spawns,
+    which is what selects the credential store and therefore the
+    subscription. The operator keeps one per isolated home and picks
+    between them with a shell alias (`~/.zshrc:92`, `claude1` =
+    `HOME=$HOME/claude-work claude`) — invisible to a systemd unit,
+    so it has to be passed. None inherits, which is the old
+    behaviour. Set via `ClaudeAgentOptions.env` rather than by
+    mutating `os.environ`: the caller resolves the knowledge base,
+    the state directory and an ssh key from its own HOME, and moving
+    it to select a subscription would quietly move all of them.
 
   `kb_root` is where findings/misses/corpus get written.
   `target` is a .fw file (or directory of them) to focus on; if
@@ -437,6 +449,10 @@ async def hunt(
     max_turns=max_turns,
     cwd=str(cwd),
     permission_mode="bypassPermissions",
+    # Selects the subscription. `ClaudeAgentOptions.env` is merged
+    # over the inherited environment and wins, so an empty dict is
+    # exactly "inherit".
+    env=({"HOME": str(claude_home)} if claude_home else {}),
     # The server key here must match SERVER_NAME: Claude Code namespaces
     # MCP tools as mcp__<key>__<tool>, and tool_names() builds that form.
     mcp_servers={SERVER_NAME: kb_server},

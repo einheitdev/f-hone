@@ -27,6 +27,8 @@ import json
 
 import pytest
 
+from pathlib import Path
+
 from harness.soak import engine, remote
 
 
@@ -158,7 +160,7 @@ def _patch(monkeypatch, fake, *, hunt=(True, "hunt OK")):
   monkeypatch.setattr(engine.remote_mod, "probe", fake.probe)
   monkeypatch.setattr(engine.remote_mod, "run_step", fake.run_step)
   monkeypatch.setattr(
-    engine, "hunt_capability", lambda probe=False: hunt
+    engine, "hunt_capability", lambda probe=False, claude_home=None: hunt
   )
   monkeypatch.setattr(
     engine, "_step_hunt",
@@ -403,7 +405,8 @@ def test_without_a_remote_every_step_runs_here(tmp_path, monkeypatch):
 
   monkeypatch.setattr(engine, "local_steps", fake_local)
   monkeypatch.setattr(
-    engine, "hunt_capability", lambda probe=False: (True, "ok")
+    engine, "hunt_capability",
+    lambda probe=False, claude_home=None: (True, "ok"),
   )
   monkeypatch.setattr(
     engine, "_step_hunt",
@@ -503,7 +506,7 @@ def test_the_driver_probes_at_preflight(tmp_path, monkeypatch):
   actually makes it."""
   seen = {}
 
-  def capability(probe=False):
+  def capability(probe=False, claude_home=None):
     seen["probe"] = probe
     return True, "hunt OK"
 
@@ -557,3 +560,135 @@ def test_wrap_puts_the_venv_first_on_path():
   wrapped = host.wrap(["hone", "soak-step", "regress"])
   assert "PATH=/opt/f-hone/.venv/bin:" in wrapped
   assert "/usr/bin" in wrapped, "clang is needed by coverage and bundle"
+
+
+# --- WHICH account, not just whether there is one --------------------
+
+def test_the_probe_runs_under_the_configured_home(monkeypatch):
+  """The whole correction. `claude1` is not a binary — it is
+  `~/.local/bin/claude` with `HOME=$HOME/claude-work` (~/.zshrc:92),
+  and the operator keeps one subscription per home.
+
+  A probe of a different home is a correct answer about an account the
+  soak never touches. That is how this check first reported an expired
+  token: it read `~/.claude`, which has been stale since June, while
+  the soak's account was live the whole time.
+  """
+  seen = {}
+
+  def fake_run(argv, **kw):
+    seen["env"] = kw.get("env") or {}
+    return _Proc(stdout="OK\n")
+
+  monkeypatch.setattr(engine.subprocess, "run", fake_run)
+  engine.hunt_credential_probe("claude", claude_home="/h/claude-work")
+  assert seen["env"]["HOME"] == "/h/claude-work"
+
+
+def test_an_unset_home_inherits_rather_than_guessing(monkeypatch):
+  """None is the honest default. Guessing a sibling directory would
+  pick a subscription by accident, which is the failure this exists
+  to prevent — not a milder version of it."""
+  monkeypatch.delenv(engine.CLAUDE_HOME_ENV, raising=False)
+  assert engine.resolve_claude_home() is None
+  monkeypatch.setenv(engine.CLAUDE_HOME_ENV, "/h/claude-work")
+  assert engine.resolve_claude_home() == "/h/claude-work"
+  # An explicit argument beats the environment.
+  assert engine.resolve_claude_home("/h/other") == "/h/other"
+
+
+def test_capability_reads_the_store_under_that_home(monkeypatch, tmp_path):
+  """The file check has to look where the CLI will look.
+
+  Every one of the operator's homes holds a `.credentials.json`, so a
+  check against the wrong one passes and says nothing.
+  """
+  work = tmp_path / "claude-work"
+  (work / ".claude").mkdir(parents=True)
+  (work / ".claude" / ".credentials.json").write_text("{}")
+  monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+  monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+  monkeypatch.setenv("HOME", str(tmp_path / "plain"))
+  monkeypatch.setattr(engine.shutil, "which", lambda _n: "/bin/claude")
+  ok, why = engine.hunt_capability(probe=False, claude_home=str(work))
+  assert ok
+  assert str(work) in why
+  # And the plain home, which has no store, is correctly negative.
+  ok2, why2 = engine.hunt_capability(probe=False)
+  assert not ok2
+  assert engine.CLAUDE_HOME_ENV in why2
+
+
+def test_the_diagnosis_names_the_account_not_just_the_command(
+  monkeypatch
+):
+  """A wrong instruction is worse than none: following it produces no
+  change and looks like the fix failed. The old text said 'run
+  `claude` once as this user', which would refresh the account the
+  soak does not use."""
+  monkeypatch.setattr(
+    engine.subprocess, "run",
+    lambda *a, **k: _Proc(stdout="401 OAuth access token has expired"),
+  )
+  _, why = engine.hunt_credential_probe("claude", claude_home="/h/w")
+  assert "HOME=/h/w" in why
+  assert "claude-work" in why, "the alias's mechanism is not named"
+  assert engine.CLAUDE_HOME_ENV in why
+  assert "WHICH account" in why
+
+
+def test_the_hunt_is_given_the_same_home_the_probe_used(
+  tmp_path, monkeypatch
+):
+  """Probing one account and hunting as another would reproduce the
+  original defect with the two halves swapped."""
+  seen = {}
+
+  def fake_hunt(**kw):
+    seen.update(kw)
+    raise RuntimeError("stop here — the arguments are the assertion")
+
+  monkeypatch.setenv(engine.CLAUDE_HOME_ENV, "/h/claude-work")
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda **k: (True, "hunt OK")
+  )
+  import harness.agents.pod as pod
+  monkeypatch.setattr(pod, "hunt", fake_hunt)
+  cfg = _cfg(tmp_path)
+  object.__setattr__(cfg, "claude_home", "/h/claude-work")
+  engine._step_hunt(cfg)
+  assert seen.get("claude_home") == "/h/claude-work"
+
+
+def test_pod_passes_home_through_options_not_os_environ():
+  """`ClaudeAgentOptions.env` rather than mutating this process.
+
+  The driver resolves the knowledge base, the state directory and an
+  ssh key from its own HOME; moving it to select a subscription would
+  be a very quiet way to move all of them.
+  """
+  import inspect
+
+  from harness.agents import pod
+  src = inspect.getsource(pod.hunt)
+  assert 'env=({"HOME": str(claude_home)} if claude_home else {})' in src
+  assert "os.environ[" not in src
+
+
+def test_the_soak_never_commits_so_signing_never_arises():
+  """`~/.zshrc:105-109` notes that unattended GPG-signed commits from a
+  claude-work shell depend on gpg-agent's primed cache. It does not
+  apply: no step in a cycle commits anything. The knowledge base is
+  written as files and committed by a human.
+
+  Pinned so a future step that starts committing has to confront the
+  question rather than inherit an answer that was only ever true by
+  accident.
+  """
+  import subprocess as sp
+  root = Path(engine.__file__).resolve().parents[2]
+  out = sp.run(
+    ["grep", "-rn", "git commit", str(root / "harness")],
+    capture_output=True, text=True,
+  ).stdout
+  assert not out.strip(), f"a soak step now commits: {out[:300]}"

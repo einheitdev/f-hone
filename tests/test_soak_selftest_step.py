@@ -328,7 +328,7 @@ def test_hunt_step_fails_with_a_diagnosis_not_a_traceback(
   it must arrive with the fix attached."""
   monkeypatch.setattr(
     engine, "hunt_capability",
-    lambda probe=False: (False, "not logged in; fix: X")
+    lambda probe=False, claude_home=None: (False, "not logged in; fix: X")
   )
   step = engine._step_hunt(_cfg(tmp_path))
   assert step.status == "failed"
@@ -353,7 +353,8 @@ def test_run_cycle_streams_each_step_as_it_finishes(
     engine, "preflight_oracles", lambda *a, **k: "bpf oracle OK"
   )
   monkeypatch.setattr(
-    engine, "hunt_capability", lambda probe=False: (True, "hunt OK")
+    engine, "hunt_capability",
+    lambda probe=False, claude_home=None: (True, "hunt OK"),
   )
   for name in (
     "_step_regress", "_step_selftest", "_step_bundle",

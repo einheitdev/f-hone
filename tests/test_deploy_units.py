@@ -227,3 +227,36 @@ def test_the_runbook_tells_the_operator_to_enable_linger():
   that never ran writes nothing — it dies silently."""
   text = (STAGING / "SOAK_RUNBOOK.md").read_text()
   assert "enable-linger" in text
+
+
+def test_the_unit_names_which_subscription_the_hunt_uses():
+  """`claude1` is a shell alias, and a systemd unit has no aliases.
+
+  The operator keeps one subscription per isolated HOME
+  (~/.zshrc:92). A unit that does not name one inherits %h — a third
+  store whose token has been expired since June — and the hunt fails
+  every tick with a diagnosis pointing at the wrong account.
+
+  It cannot be checked by looking, either: all three homes contain a
+  `.credentials.json`. Only a live request distinguishes them.
+  """
+  text = SERVICE.read_text()
+  assert "HONE_CLAUDE_HOME=" in text
+  assert "--claude-home" in text, (
+    "the unit sets the variable but never passes it, so it does "
+    "nothing at all"
+  )
+
+
+def test_the_unit_passes_every_variable_it_defines():
+  """A variable defined and never passed is decoration that reads
+  like configuration — and the operator edits it expecting an effect."""
+  import re
+  text = SERVICE.read_text()
+  defined = set(re.findall(r"^Environment=(HONE_[A-Z_]+)=", text,
+                           re.MULTILINE))
+  exec_start = text[text.index("ExecStart="):]
+  for name in defined:
+    assert f"${name}" in exec_start, (
+      f"{name} is defined in the unit but never reaches the command"
+    )

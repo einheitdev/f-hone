@@ -37,6 +37,25 @@ Environment=HONE_REMOTE=worker@10.101.0.100
 # unhelpful, and once per tick for a whole weekend.
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
+# WHICH subscription the hunt authenticates as.
+#
+# There is no `claude1` binary. The operator keeps one subscription
+# per isolated HOME and selects between them with a shell alias
+# (~/.zshrc:92):
+#
+#     alias claude1='HOME=$HOME/claude-work claude'
+#     alias claude2='HOME=$HOME/claude-private claude'
+#
+# A systemd unit is not an interactive zsh, so the alias does not
+# exist here and %h is the plain account home — a THIRD store, whose
+# token has been expired since June. The selection therefore has to
+# be named explicitly, and this is where it is named.
+#
+# It cannot be guessed and it cannot be checked by looking: all three
+# homes contain a `.credentials.json`. Only `claude -p` under the
+# right one distinguishes them, which is what the preflight now runs.
+Environment=HONE_CLAUDE_HOME=%h/claude-work
+
 Environment=HONE_STATE_DIR=%h/.local/state/hone-soak
 Environment=HONE_TARGET=%h/dev/workspaces/hone/f/fwl/examples/dogfood_v02.fw
 Environment=HONE_MODEL=claude-opus-4-7
@@ -66,7 +85,8 @@ ExecStart=/bin/sh -c 'exec "$HONE_ROOT/f-hone/.venv/bin/hone" soak \
   --remote "$HONE_REMOTE" \
   --model "$HONE_MODEL" \
   --budget-usd "$HONE_BUDGET_USD" \
-  --cadence-minutes "$HONE_CADENCE_MINUTES"'
+  --cadence-minutes "$HONE_CADENCE_MINUTES" \
+  --claude-home "$HONE_CLAUDE_HOME"'
 
 # Time bound. MEASURED, not guessed. One cycle end to end on deb-02
 # (4 vCPU), uncontended, 2026-08-14:

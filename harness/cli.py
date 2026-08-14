@@ -36,6 +36,7 @@ from .selftest import writes as selftest_writes
 from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
 from .soak import remote as remote_soak
+from .soak import engine as remote_soak_engine
 from .soak.engine import STEP_NAMES, local_steps
 from .soak.engine import StepResult as SoakStepResult
 from .soak.remote import RemoteHost
@@ -328,9 +329,18 @@ def fuzz(
     "checksum-corruption)."
   ),
 )
+@click.option(
+  "--claude-home", default=None,
+  help="HOME for the `claude` CLI, which selects WHICH subscription's "
+       "credential store it reads. Defaults to $HONE_CLAUDE_HOME, "
+       "then to the inherited HOME. The operator's `claude1` is a "
+       "shell alias that sets this (~/.zshrc:92); an alias does not "
+       "exist in a systemd unit, so it has to be named.",
+)
 def hunt(
   kb: Path, target: Path | None, fwl_repo: Path | None,
   max_turns: int, model: str, solr_url: str, focus: str | None,
+  claude_home: str | None,
 ) -> None:
   """Agentic bug hunt — Claude reads source, hypothesizes, tests, iterates.
 
@@ -348,9 +358,11 @@ def hunt(
   # PATH and we don't want to error at module load if it isn't.
   from .agents.pod import hunt as _hunt
 
+  home = remote_soak_engine.resolve_claude_home(claude_home)
   _console.print(
     f"[bold]hone hunt[/bold]  kb={kb}  target={target or '(any)'}  "
-    f"max_turns={max_turns}"
+    f"max_turns={max_turns}  "
+    f"claude_home={home or '(inherited)'}"
   )
   result = asyncio.run(_hunt(
     kb_root=kb,
@@ -360,6 +372,7 @@ def hunt(
     model=model,
     solr_url=solr_url or None,
     focus=focus,
+    claude_home=home,
   ))
   _console.print(
     f"\n[bold]hunt complete[/bold]  turns={result.turns}  "
@@ -931,12 +944,20 @@ def kb_theories(kb: Path, status: str | None) -> None:
   help="How often the driver is scheduled. Recorded with each cycle "
        "so the digest can tell a quiet weekend from an absent one.",
 )
+@click.option(
+  "--claude-home", default=None,
+  help="HOME for the `claude` CLI, which selects WHICH subscription's "
+       "credential store it reads. Defaults to $HONE_CLAUDE_HOME, "
+       "then to the inherited HOME. The operator's `claude1` is a "
+       "shell alias that sets this (~/.zshrc:92); an alias does not "
+       "exist in a systemd unit, so it has to be named.",
+)
 def soak(
   kb: Path, fwl_repo: Path, target: Path | None, fwl_bin: str | None,
   model: str, hunt_turns: int, budget_usd: float, state_dir: Path,
   coverage_every: int, daemon_hunt_share: float, remote: str | None,
   remote_key: str | None, remote_hone: str, remote_fwl_repo: str,
-  remote_kb: str, cadence_minutes: int,
+  remote_kb: str, cadence_minutes: int, claude_home: str | None,
 ) -> None:
   """One soak cycle: preflight, regress, selftest, fuzz, hunt, tune.
 
@@ -975,6 +996,7 @@ def soak(
     state_dir=state_dir, coverage_every=coverage_every,
     daemon_hunt_share=daemon_hunt_share, remote=host,
     cadence_minutes=cadence_minutes,
+    claude_home=remote_soak_engine.resolve_claude_home(claude_home),
   )
   where = host.describe() if host else f"local uid={os.geteuid()}"
   _console.print(

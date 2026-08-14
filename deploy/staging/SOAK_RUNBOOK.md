@@ -87,17 +87,30 @@ The first journal line should read `[INFO] Loaded BPF object from /usr/share/f/c
 
 ## 3. The driver (workstation)
 
-Log the `claude` CLI in **as the user the timer will run as, with the HOME that user's units get**, and confirm it:
+**Confirm WHICH subscription the hunt will use, then confirm it works.**
+
+There is no `claude1` binary. The operator keeps one subscription per isolated `HOME` and selects between them with a shell alias (`~/.zshrc:92`):
 
 ```sh
-env HOME="$HOME" claude -p 'reply with exactly: OK' | head -1
+alias claude1='HOME=$HOME/claude-work claude'
+alias claude2='HOME=$HOME/claude-private claude'
 ```
 
-Anything other than `OK` means every hunt fails, all weekend, while every other step prints green.
+A systemd user unit is not an interactive zsh, so **that alias does not exist there**. Whatever `HOME` systemd hands the unit — `%h`, the plain account home — is the store the CLI reads, and on this workstation that is a third account whose token expired in June. The unit therefore names the home explicitly:
 
-**Check the HOME, not just the login.** A systemd user unit runs with `%h` — the account's real home — which is not necessarily the home an interactive shell or a tooling wrapper is using. Measured while building this topology: `~karl/.claude/.credentials.json` existed and the static capability check answered `hunt OK`, while `claude -p` under that HOME answered `401 OAuth access token has expired`. A stored OAuth token is on a refresh cycle; from the filesystem an expired one is indistinguishable from a live one.
+```
+Environment=HONE_CLAUDE_HOME=%h/claude-work
+```
 
-That is why the preflight now *probes* rather than stats: it runs one `claude -p` per cycle and reports `HUNT CANNOT RUN` when the answer is an auth error. If you see that, run `claude` once interactively as this user to re-authenticate — the token then refreshes itself for as long as the soak keeps using it.
+**This cannot be checked by looking.** All three homes contain a `.credentials.json`; two of them are months out of date. A file-existence check passes against every one of them and tells you nothing — that is this round's own defect with a second account attached. Only a live request distinguishes them:
+
+```sh
+HOME=$HOME/claude-work claude -p 'reply with exactly: OK'
+```
+
+Anything other than `OK` means every hunt fails all weekend while every other step prints green. The preflight now runs exactly this once per cycle and reports the answer in its first line, naming the HOME it used — so a wrong account shows up as a wrong path, not as a mysterious 401.
+
+Do not copy a credential file anywhere to fix this. The hunt runs on the host, which is the whole point of the topology; only the environment needs to be right.
 
 Install the user units:
 
@@ -151,7 +164,7 @@ Five lines of the first tick decide whether the rest of the weekend means anythi
 - `preflight ok remote worker@…:/opt/f-hone reachable, sudo uid=0; bpf oracle OK (uid=0); hunt OK (…)` — three claims in one line, and each has failed at least once:
   - **remote unreachable** aborts the cycle. Nothing was measured. It is reported as an abort, never as a pass.
   - **bpf oracle unavailable** aborts too. BPF_PROG_RUN needs root there, and a skipped oracle does not fail a case — a soak without it compares one oracle against itself and prints a wall of green.
-  - **`HUNT CANNOT RUN — …`** does *not* abort. The other steps are real measurements without it. But half of cycles draw `--focus daemon-wiring`, and one $3.16 run of that focus produced three confirmed findings against zero compiler bugs from ~3,400 fuzz candidates. This is now a fact about **this machine**, not the VM, and it is a PROBED fact: the preflight runs one `claude -p` rather than checking that a credentials file exists. A line reading `hunt OK (…, … answered)` means the CLI replied this cycle.
+  - **`HUNT CANNOT RUN — …`** does *not* abort. The other steps are real measurements without it. But half of cycles draw `--focus daemon-wiring`, and one $3.16 run of that focus produced three confirmed findings against zero compiler bugs from ~3,400 fuzz candidates. This is now a fact about **this machine**, not the VM, and it is a PROBED fact: the preflight runs one `claude -p` rather than checking that a credentials file exists. A line reading `hunt OK (…, HOME=… (from HONE_CLAUDE_HOME), …/.credentials.json answered)` means the CLI replied this cycle **and names which account answered** — read the HOME, not just the OK, because every one of the operator's homes holds a credentials file and only one of them is current.
 
   One thing this line does NOT claim: the hunt runs on the workstation, where `kernel.unprivileged_bpf_disabled` blocks `BPF_PROG_RUN`, so the agent is told up front that it cannot observe interpreter-vs-bpf divergence in that session and must not read a single-oracle pass as clean. That is a real narrowing versus a hunt with root — and it is measured against a hunt that could not start at all, which is what the previous topology had.
 - `selftest ok detection N/M over K cases` — the cycle's licence to report green. If planted defects survived, every other green step this weekend is unproven.
@@ -192,7 +205,7 @@ Three things to read, in order of severity:
 
 1. **`NO CYCLE STARTED during …`** — the new one, and the cost of moving the driver off the VM. The workstation writes nothing when it is asleep, rebooting, or off the network, so a weekend that ran six hours would otherwise look exactly like a weekend that ran quietly for forty-eight. The digest compares the cycles it has against the cadence recorded with them and names the windows with none. `Persistent=false` on the timer means missed ticks are NOT caught up — deliberately, so a wake-up does not spend the day's hunt budget in ten minutes — so a gap is permanent and the report is the only record of it. Check `systemctl --user list-timers hone-soak` and `loginctl show-user $USER -p Linger`.
 2. **`ABORTED`** — the cycle measured nothing. Either the VM was unreachable or its oracle preflight refused. The failed-steps list says which.
-3. **A failed `hunt` step with a credential message is not a transient.** It repeats every tick until fixed, and it removes the highest-yield instrument while everything else stays green. Since the split, the fix is on THIS machine: `claude` login, or `ANTHROPIC_API_KEY` in `~/.config/hone-soak.env`.
+3. **A failed `hunt` step with a credential message is not a transient.** It repeats every tick until fixed, and it removes the highest-yield instrument while everything else stays green. Since the split, the fix is on THIS machine — and **check the HOME in the message before re-authenticating anything**. The most likely cause is not an expired login but the wrong account: `HONE_CLAUDE_HOME` pointing somewhere other than the subscription the operator means, in which case a perfectly valid 401 is being reported for a store the soak should never have read.
 
 Raw state:
 
