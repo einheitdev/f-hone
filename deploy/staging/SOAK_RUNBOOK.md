@@ -117,15 +117,30 @@ The first journal line should read `[INFO] Loaded BPF object from
 
 ## 3. The driver (workstation)
 
-Log the `claude` CLI in **as the user the timer will run as**, and
-confirm it:
+Log the `claude` CLI in **as the user the timer will run as, with the
+HOME that user's units get**, and confirm it:
 
 ```sh
-claude -p 'reply with OK' | head -1
+env HOME="$HOME" claude -p 'reply with exactly: OK' | head -1
 ```
 
-`Not logged in` here means every hunt fails, all weekend, while every
-other step prints green.
+Anything other than `OK` means every hunt fails, all weekend, while
+every other step prints green.
+
+**Check the HOME, not just the login.** A systemd user unit runs with
+`%h` — the account's real home — which is not necessarily the home an
+interactive shell or a tooling wrapper is using. Measured while
+building this topology: `~karl/.claude/.credentials.json` existed and
+the static capability check answered `hunt OK`, while `claude -p`
+under that HOME answered `401 OAuth access token has expired`. A
+stored OAuth token is on a refresh cycle; from the filesystem an
+expired one is indistinguishable from a live one.
+
+That is why the preflight now *probes* rather than stats: it runs one
+`claude -p` per cycle and reports `HUNT CANNOT RUN` when the answer is
+an auth error. If you see that, run `claude` once interactively as
+this user to re-authenticate — the token then refreshes itself for as
+long as the soak keeps using it.
 
 Install the user units:
 
@@ -195,7 +210,18 @@ means anything. Read them before walking away.
     real measurements without it. But half of cycles draw `--focus
     daemon-wiring`, and one $3.16 run of that focus produced three
     confirmed findings against zero compiler bugs from ~3,400 fuzz
-    candidates. This is now a fact about **this machine**, not the VM.
+    candidates. This is now a fact about **this machine**, not the VM,
+    and it is a PROBED fact: the preflight runs one `claude -p` rather
+    than checking that a credentials file exists. A line reading
+    `hunt OK (…, … answered)` means the CLI replied this cycle.
+
+  One thing this line does NOT claim: the hunt runs on the
+  workstation, where `kernel.unprivileged_bpf_disabled` blocks
+  `BPF_PROG_RUN`, so the agent is told up front that it cannot observe
+  interpreter-vs-bpf divergence in that session and must not read a
+  single-oracle pass as clean. That is a real narrowing versus a hunt
+  with root — and it is measured against a hunt that could not start
+  at all, which is what the previous topology had.
 - `selftest ok  detection N/M over K cases` — the cycle's licence to
   report green. If planted defects survived, every other green step
   this weekend is unproven.

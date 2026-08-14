@@ -327,7 +327,8 @@ def test_hunt_step_fails_with_a_diagnosis_not_a_traceback(
   """`did not run` must never reach a caller looking like a pass, and
   it must arrive with the fix attached."""
   monkeypatch.setattr(
-    engine, "hunt_capability", lambda: (False, "not logged in; fix: X")
+    engine, "hunt_capability",
+    lambda probe=False: (False, "not logged in; fix: X")
   )
   step = engine._step_hunt(_cfg(tmp_path))
   assert step.status == "failed"
@@ -351,7 +352,9 @@ def test_run_cycle_streams_each_step_as_it_finishes(
   monkeypatch.setattr(
     engine, "preflight_oracles", lambda *a, **k: "bpf oracle OK"
   )
-  monkeypatch.setattr(engine, "hunt_capability", lambda: (True, "hunt OK"))
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda probe=False: (True, "hunt OK")
+  )
   for name in (
     "_step_regress", "_step_selftest", "_step_bundle",
     "_step_hunt", "_step_tune",

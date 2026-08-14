@@ -58,6 +58,7 @@ import json
 import os
 import random
 import shutil
+import subprocess
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -238,7 +239,72 @@ def preflight_oracles(fwl_bin: str, timeout: float = 120.0) -> str:
   )
 
 
-def hunt_capability() -> tuple[bool, str]:
+# What the CLI says when its stored OAuth token has aged out. Matched
+# case-insensitively; the point is to name the fix, and the fix for an
+# expired token is different from the fix for no token at all.
+_EXPIRED_MARKERS = (
+  "oauth access token has expired",
+  "failed to authenticate",
+  "not logged in",
+  "invalid api key",
+  "authentication_error",
+)
+
+
+def hunt_credential_probe(
+  cli: str, timeout: float = 90.0
+) -> tuple[bool, str]:
+  """Ask the CLI whether its credential still WORKS, not just exists.
+
+  A stored `~/.claude/.credentials.json` is an OAuth token on a
+  refresh cycle. A file check says a token is present; it says nothing
+  about whether the token is live, and an expired one looks identical
+  from the filesystem. Measured on this workstation while building the
+  split topology: `~/.claude/.credentials.json` existed, the static
+  check said `hunt OK`, and `claude -p` answered `401 OAuth access
+  token has expired`.
+
+  That is the same defect as every other one this harness exists to
+  find — a check that passes without proving anything — and it would
+  have cost a whole weekend of hunts while the preflight line the
+  runbook tells the operator to read said the hunt was fine.
+
+  One round trip and a handful of output tokens, once per cycle,
+  against a 40-50 minute cycle whose most productive step this gates.
+
+  Returns:
+    (True, description) when the CLI answered, else (False, what it
+    said and what to do about it).
+  """
+  try:
+    proc = subprocess.run(
+      [cli, "-p", "reply with exactly: OK"],
+      capture_output=True, text=True, timeout=timeout,
+    )
+  except subprocess.TimeoutExpired:
+    return False, (
+      f"`{cli} -p` did not answer within {timeout:.0f}s. Treated as "
+      "unavailable: the hunt would spend its whole turn budget "
+      "against the same wall."
+    )
+  except OSError as exc:
+    return False, f"could not run `{cli}`: {exc}"
+  blob = f"{proc.stdout}\n{proc.stderr}".lower()
+  hit = next((m for m in _EXPIRED_MARKERS if m in blob), "")
+  if hit or proc.returncode != 0:
+    return False, (
+      f"the `claude` CLI answered `"
+      f"{(proc.stdout or proc.stderr).strip()[:160]}`. The stored "
+      "credential exists but does NOT work — an OAuth token on a "
+      "refresh cycle looks identical from the filesystem whether it "
+      "is live or expired. Fix: run `claude` once interactively as "
+      "the user this driver runs as (check HOME — a systemd user "
+      "unit gets %h, which may not be the home you logged in from)."
+    )
+  return True, "credential answered"
+
+
+def hunt_capability(probe: bool = False) -> tuple[bool, str]:
   """Can the agentic hunt start on this host at all?
 
   Called on the machine the hunt RUNS on, which since the topology
@@ -275,10 +341,18 @@ def hunt_capability() -> tuple[bool, str]:
     (False, a diagnosis naming what is missing and how to fix it).
 
   A negative answer is definitive: with no credential source at all the
-  CLI cannot authenticate. A positive one is not — an expired token
-  still looks like a token from here — so the hunt step remains the
-  proof, and this only removes the class of failure that has no
-  diagnosis attached.
+  CLI cannot authenticate. A positive one is only as good as `probe`
+  — an expired token is indistinguishable from a live one on the
+  filesystem, and that is not hypothetical: measured on this
+  workstation, a present `~/.claude/.credentials.json` reported `hunt
+  OK` while `claude -p` answered `401 OAuth access token has expired`.
+  Pass `probe=True` (the driver's preflight does) to make the positive
+  answer mean something.
+
+  Args:
+    probe: also ask the CLI whether its credential still works. Costs
+      one round trip; buys the difference between "a token file is
+      there" and "the hunt will run".
   """
   try:
     import claude_agent_sdk  # noqa: F401
@@ -318,7 +392,17 @@ def hunt_capability() -> tuple[bool, str]:
       "ANTHROPIC_API_KEY in ~/.config/hone-soak.env, which the user "
       "unit reads."
     )
-  return True, f"hunt OK ({cli}, credentials via {sources[0]})"
+  if probe:
+    live, why = hunt_credential_probe(cli)
+    if not live:
+      return False, (
+        f"the credential at {sources[0]} does not work: {why}"
+      )
+    return True, f"hunt OK ({cli}, {sources[0]} answered)"
+  return True, (
+    f"hunt OK ({cli}, credentials via {sources[0]} — UNPROBED, file "
+    "presence only)"
+  )
 
 
 def _step_preflight(cfg: SoakConfig) -> StepResult:
@@ -499,7 +583,7 @@ def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
   # does not abort the cycle — the other steps are real measurements
   # without it — but a cycle that cannot hunt is a degraded cycle and
   # must say so before anyone walks away from it.
-  hunt_ok, hunt_detail = hunt_capability()
+  hunt_ok, hunt_detail = hunt_capability(probe=True)
   if not hunt_ok:
     detail += f"; HUNT CANNOT RUN — {hunt_detail}"
   else:

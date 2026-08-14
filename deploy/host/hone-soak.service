@@ -31,6 +31,12 @@ Environment=HONE_ROOT=%h/dev/workspaces/hone
 # than being discovered twenty minutes into a selftest.
 Environment=HONE_REMOTE=worker@10.101.0.100
 
+# The `claude` CLI installs to ~/.local/bin, and a systemd user
+# manager does not reliably inherit a login shell's PATH. Without this
+# the hunt fails as "the `claude` CLI is not on PATH" — accurate,
+# unhelpful, and once per tick for a whole weekend.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
 Environment=HONE_STATE_DIR=%h/.local/state/hone-soak
 Environment=HONE_TARGET=%h/dev/workspaces/hone/f/fwl/examples/dogfood_v02.fw
 Environment=HONE_MODEL=claude-opus-4-7

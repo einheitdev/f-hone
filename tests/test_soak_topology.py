@@ -157,7 +157,9 @@ def _cfg(tmp_path, **kw):
 def _patch(monkeypatch, fake, *, hunt=(True, "hunt OK")):
   monkeypatch.setattr(engine.remote_mod, "probe", fake.probe)
   monkeypatch.setattr(engine.remote_mod, "run_step", fake.run_step)
-  monkeypatch.setattr(engine, "hunt_capability", lambda: hunt)
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda probe=False: hunt
+  )
   monkeypatch.setattr(
     engine, "_step_hunt",
     lambda cfg: engine.StepResult(name="hunt", status="ok", detail="ran"),
@@ -397,7 +399,9 @@ def test_without_a_remote_every_step_runs_here(tmp_path, monkeypatch):
     return [engine.StepResult(name=name, status="ok")]
 
   monkeypatch.setattr(engine, "local_steps", fake_local)
-  monkeypatch.setattr(engine, "hunt_capability", lambda: (True, "ok"))
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda probe=False: (True, "ok")
+  )
   monkeypatch.setattr(
     engine, "_step_hunt",
     lambda cfg: engine.StepResult(name="hunt", status="ok"),
@@ -426,3 +430,91 @@ def test_every_remote_step_name_is_dispatchable(tmp_path):
   hours in, on the far side, with a click usage error."""
   for name in engine.REMOTE_STEPS:
     assert name in engine.STEP_NAMES
+
+
+# --- the credential, probed rather than assumed -----------------------
+
+class _Proc:
+  def __init__(self, stdout="", stderr="", returncode=0):
+    self.stdout = stdout
+    self.stderr = stderr
+    self.returncode = returncode
+
+
+def test_an_expired_token_is_caught_by_the_probe(monkeypatch):
+  """MEASURED on this workstation while building the split topology.
+
+  `~/.claude/.credentials.json` existed, the static check answered
+  `hunt OK`, and `claude -p` answered `401 OAuth access token has
+  expired`. A file check proves a token is present and nothing about
+  whether it works — and this is the line the runbook tells the
+  operator to read before walking away for a weekend.
+  """
+  monkeypatch.setattr(
+    engine.subprocess, "run",
+    lambda *a, **k: _Proc(
+      stdout="Failed to authenticate. API Error: 401 OAuth access "
+             "token has expired. Re-authenticate to continue."
+    ),
+  )
+  ok, why = engine.hunt_credential_probe("claude")
+  assert not ok
+  assert "does NOT work" in why
+  assert "HOME" in why, "the fix must mention which home was used"
+
+
+def test_a_live_credential_passes_the_probe(monkeypatch):
+  monkeypatch.setattr(
+    engine.subprocess, "run", lambda *a, **k: _Proc(stdout="OK\n")
+  )
+  ok, _ = engine.hunt_credential_probe("claude")
+  assert ok
+
+
+def test_a_hanging_cli_is_unavailable_not_ok(monkeypatch):
+  """The hunt would otherwise spend its whole turn budget against the
+  same wall, once per cycle, all weekend."""
+  import subprocess as sp
+
+  def hang(*a, **k):
+    raise sp.TimeoutExpired(cmd="claude", timeout=1)
+
+  monkeypatch.setattr(engine.subprocess, "run", hang)
+  ok, why = engine.hunt_credential_probe("claude", timeout=1)
+  assert not ok
+  assert "did not answer" in why
+
+
+def test_the_unprobed_answer_says_so(monkeypatch, tmp_path):
+  """A positive answer that was never checked must not read like one
+  that was. Two green preflight lines meaning different things is the
+  shape of every defect this harness exists to find."""
+  monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+  monkeypatch.setattr(engine.shutil, "which", lambda _n: "/usr/bin/claude")
+  ok, why = engine.hunt_capability(probe=False)
+  assert ok and "UNPROBED" in why
+
+
+def test_the_driver_probes_at_preflight(tmp_path, monkeypatch):
+  """The probe is worth one round trip per cycle only if the cycle
+  actually makes it."""
+  seen = {}
+
+  def capability(probe=False):
+    seen["probe"] = probe
+    return True, "hunt OK"
+
+  fake = _FakeRemote(_payloads())
+  monkeypatch.setattr(engine.remote_mod, "probe", fake.probe)
+  monkeypatch.setattr(engine.remote_mod, "run_step", fake.run_step)
+  monkeypatch.setattr(engine, "hunt_capability", capability)
+  monkeypatch.setattr(
+    engine, "_step_hunt",
+    lambda cfg: engine.StepResult(name="hunt", status="ok"),
+  )
+  monkeypatch.setattr(
+    engine, "_step_tune",
+    lambda cfg: engine.StepResult(name="tune", status="ok"),
+  )
+  engine.run_cycle(_cfg(tmp_path))
+  assert seen["probe"] is True
