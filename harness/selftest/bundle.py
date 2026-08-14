@@ -760,6 +760,11 @@ _PRIVATE_MAP_PREFIXES = (
 # correct and is what makes conntrack work across zones at all.
 _SHARED_MAP_NAMES = (
   "conntrack", "fwl_nat", "fwl_nat_cfg", "fwl_log_events",
+  # Bundle-wide tallies. Both count events of ONE bundle-wide thing —
+  # the NAT table, and the box's own routing table — so a per-zone copy
+  # would report whichever zone happened to act rather than what the
+  # box does.
+  "fwl_nat_stats", "fwl_route_stats",
 )
 
 

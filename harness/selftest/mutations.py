@@ -131,10 +131,10 @@ CATALOGUE: tuple[Mutation, ...] = (
   ),
   Mutation(
     id="zone_redirect_to_pass",
-    description="`redirect to <zone>` emits XDP_PASS instead of "
-                "bpf_redirect_map — the packet never leaves the zone",
+    description="`redirect to <zone>` emits XDP_PASS instead of the "
+                "zone's forward — the packet never leaves the zone",
     target="emitter.py",
-    find='return f"bpf_redirect_map(&fwl_devmap_{zone}, 0, 0)"',
+    find='return f"fwl_redirect_{zone}(ctx)"',
     replace='return "XDP_PASS"',
     oracle="bpf",
     requires="zone_redirect",
