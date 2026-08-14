@@ -6,6 +6,24 @@ handlers, awk arithmetic and exit-code plumbing that nobody could
 debug. This calls the same library functions the CLI calls, so a
 failing step raises where it failed.
 
+Where the steps run
+-------------------
+A cycle needs two things that are not on one machine: root with a
+working `BPF_PROG_RUN` (the VM), and a credential the `claude` CLI
+accepts (the operator's workstation, where his subscription lives).
+With `SoakConfig.remote` set, the driver runs on the host, the
+privileged steps are executed over ssh, and the hunt runs locally —
+the same topology `takt` uses, where the Claude process never runs on
+a VM and the VM only ever executes commands. With `remote` unset
+every step runs in-process, which is what the tests do and what a
+single-machine run still does.
+
+**The step functions are identical in both topologies.** Only the
+process they execute in changes. That is deliberate: KNOWN_RED
+handling, the bundle instrument's third verdict and every other thing
+that makes a step honest has exactly one implementation, and moving
+the work to another machine cannot quietly get a different one.
+
 Cycle order — the first step is the important one:
 
   0. preflight   refuse to run at all unless BOTH oracles work
@@ -48,6 +66,8 @@ from pathlib import Path
 
 from ..oracles.bpf_runner import run_corpus
 from ..selftest import run_selftest
+from .remote import RemoteHost, RemoteUnavailable
+from . import remote as remote_mod
 
 _PROBE_PKT = """name: oracle availability probe
 source_fw: |
@@ -70,6 +90,32 @@ class StepResult:
   detail: str = ""
   seconds: float = 0.0
   findings: int = 0
+  # Machine-readable numbers the DRIVER needs, as opposed to the prose
+  # an operator reads. Only the coverage step uses it today: the
+  # uncovered-outcome count has to cross a machine boundary so the
+  # host — the one place that sees every cycle — can compute the
+  # delta. A step executed remotely writes no cycle state of its own.
+  data: dict = field(default_factory=dict)
+
+  def to_dict(self) -> dict:
+    """Serialise for the JSONL record and for the ssh transport."""
+    return {
+      "name": self.name, "status": self.status, "detail": self.detail,
+      "seconds": round(self.seconds, 1), "findings": self.findings,
+      "data": self.data,
+    }
+
+  @classmethod
+  def from_dict(cls, raw: dict) -> "StepResult":
+    """Rebuild a step a remote host measured."""
+    return cls(
+      name=str(raw.get("name", "?")),
+      status=str(raw.get("status", "failed")),
+      detail=str(raw.get("detail", "")),
+      seconds=float(raw.get("seconds", 0.0)),
+      findings=int(raw.get("findings", 0)),
+      data=dict(raw.get("data") or {}),
+    )
 
 
 @dataclass
@@ -102,6 +148,15 @@ class SoakConfig:
   # findings; ~3,400 compiler fuzz candidates over months produced
   # none. The weight follows the evidence.
   daemon_hunt_share: float = 0.5
+  # Where the privileged steps run. None means "this machine", which
+  # is what the tests and a single-box run do. Set, it names the VM
+  # that has root and a working BPF_PROG_RUN; the hunt still runs
+  # here, because the credential is here.
+  remote: RemoteHost | None = None
+  # Cadence the driver is scheduled at, in minutes. Recorded with
+  # each cycle so the digest can tell "the host was asleep" from "the
+  # soak was running and found nothing" — see `report.build_digest`.
+  cadence_minutes: int = 90
 
 
 @dataclass
@@ -111,6 +166,11 @@ class SoakReport:
   started: str
   steps: list[StepResult] = field(default_factory=list)
   aborted: str = ""
+  # "local", or "host -> user@vm:/opt/f-hone". Recorded because a
+  # number measured on another machine and a number measured here are
+  # not interchangeable evidence, and the report should say which it
+  # is without anyone having to remember how the box was configured.
+  topology: str = "local"
 
   @property
   def findings(self) -> int:
@@ -181,6 +241,16 @@ def preflight_oracles(fwl_bin: str, timeout: float = 120.0) -> str:
 def hunt_capability() -> tuple[bool, str]:
   """Can the agentic hunt start on this host at all?
 
+  Called on the machine the hunt RUNS on, which since the topology
+  split is the driver's host and not the oracle VM. That is the whole
+  reason the split exists: root with a working `BPF_PROG_RUN` is on
+  the VM, the credential the `claude` CLI accepts is on the operator's
+  workstation, and the answer to "give the VM a credential" is that
+  there is no API key to give. Copying `~/.claude/.credentials.json`
+  across is not a fix either — it is an OAuth token on a refresh
+  cycle, so it would go stale mid-weekend and the hunts would resume
+  failing with a less obvious error than the one they fail with now.
+
   Three things have to be true, and each one fails differently:
 
     1. `claude_agent_sdk` is importable;
@@ -241,10 +311,36 @@ def hunt_capability() -> tuple[bool, str]:
       f"{home}/.claude/.credentials.json. Every hunt this cycle and "
       "every cycle after it will fail, and HALF of them are the "
       "daemon-wiring hunts that are this soak's highest-yield step. "
-      "Fix: put ANTHROPIC_API_KEY in /etc/default/hone-soak (the "
-      "unit reads it) or run `claude` once as this user to log in."
+      "The hunt runs on the DRIVER's host, so this is the machine "
+      "that needs the credential — not the oracle VM. Fix: run "
+      "`claude` once as this user to log in (a subscription login is "
+      "what the driver-on-the-host topology exists to use), or put "
+      "ANTHROPIC_API_KEY in ~/.config/hone-soak.env, which the user "
+      "unit reads."
     )
   return True, f"hunt OK ({cli}, credentials via {sources[0]})"
+
+
+def _step_preflight(cfg: SoakConfig) -> StepResult:
+  """The oracle preflight, as a step so it can cross a machine border.
+
+  Only the ORACLE half is here. Hunt capability is checked by the
+  driver, on the machine the hunt runs on — which after the topology
+  split is not this one when this one is the VM. Asking the VM whether
+  it can hunt would answer a question nobody needs and miss the one
+  that matters.
+  """
+  def go() -> StepResult:
+    try:
+      return StepResult(
+        name="preflight", status="ok",
+        detail=preflight_oracles(cfg.fwl_bin),
+      )
+    except OraclePreflightError as exc:
+      return StepResult(
+        name="preflight", status="failed", detail=str(exc)
+      )
+  return _timed("preflight", go)
 
 
 def _entropy_seed() -> int:
@@ -256,6 +352,92 @@ def _entropy_seed() -> int:
   nothing.
   """
   return random.SystemRandom().getrandbits(32)
+
+
+# Steps that need root and a working BPF_PROG_RUN, in cycle order.
+# Everything not in here runs where the driver runs: the hunt because
+# that is where the credential is, `tune` because it only reads the
+# knowledge base.
+REMOTE_STEPS = ("regress", "selftest", "bundle", "coverage", "fuzz")
+
+
+def local_steps(
+  cfg: SoakConfig, name: str, prev_uncovered: int | None = None,
+) -> list[StepResult]:
+  """Run one named step (or step group) in this process.
+
+  The single implementation of every step, called both by a local
+  cycle and — through `hone soak-step` — by a remote one.
+  """
+  if name == "preflight":
+    return [_step_preflight(cfg)]
+  if name == "regress":
+    return [_step_regress(cfg)]
+  if name == "selftest":
+    return [_step_selftest(cfg)]
+  if name == "bundle":
+    return [_step_bundle(cfg)]
+  if name == "coverage":
+    return [_step_branch_coverage(cfg, prev_uncovered)]
+  if name == "fuzz":
+    return _steps_fuzz(cfg)
+  raise KeyError(f"no such soak step: {name}")
+
+
+STEP_NAMES = (
+  "preflight", "regress", "selftest", "bundle", "coverage", "fuzz",
+)
+
+
+def _dispatch(
+  cfg: SoakConfig, name: str, prev_uncovered: int | None = None,
+) -> list[StepResult]:
+  """Run a step here, or on the remote when one is configured.
+
+  Raises:
+    RemoteUnavailable: propagated deliberately. A step that could not
+      be dispatched is not a failed measurement, it is no measurement,
+      and `run_cycle` aborts the whole cycle on it rather than filing
+      a dozen unrelated-looking failures.
+  """
+  if cfg.remote is None:
+    return local_steps(cfg, name, prev_uncovered)
+  extra: list[str] = []
+  if name == "coverage" and prev_uncovered is not None:
+    extra = ["--prev-uncovered", str(prev_uncovered)]
+  payload = remote_mod.run_step(cfg.remote, name, extra)
+  steps = payload.get("steps")
+  if not isinstance(steps, list) or not steps:
+    raise RemoteUnavailable(
+      f"step `{name}` on {cfg.remote.destination} answered with no "
+      f"steps: {str(payload)[:300]}"
+    )
+  results = [StepResult.from_dict(s) for s in steps]
+  _absorb_kb(cfg, payload.get("kb") or {}, results)
+  return results
+
+
+def _absorb_kb(
+  cfg: SoakConfig, delta: dict, steps: list[StepResult]
+) -> None:
+  """Write a remote step's new knowledge-base files into ours.
+
+  A finding written on the VM and never carried back is the one
+  artifact a soak exists to produce, lost on exactly the cycles that
+  found something. Any problem doing so is appended to the step's
+  detail and turns it red — losing evidence is not a footnote.
+  """
+  if not delta.get("files") and not delta.get("overflow"):
+    return
+  written, problems = remote_mod.apply_kb_files(cfg.kb, delta)
+  target = steps[-1]
+  if written:
+    target.detail += f"; {written} kb file(s) carried back"
+  if problems:
+    target.status = "failed"
+    target.detail += (
+      f"; KB TRANSFER INCOMPLETE: {'; '.join(problems[:3])}"
+    )
 
 
 def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
@@ -270,7 +452,12 @@ def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
   before walking away; they have to exist by then.
   """
   started = datetime.now(timezone.utc).isoformat(timespec="seconds")
-  report = SoakReport(started=started)
+  report = SoakReport(
+    started=started,
+    topology=(
+      f"host -> {cfg.remote.describe()}" if cfg.remote else "local"
+    ),
+  )
 
   def emit(step: StepResult) -> StepResult:
     """Record a step and stream it to the caller."""
@@ -279,35 +466,85 @@ def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
       on_step(step)
     return step
 
-  try:
-    detail = preflight_oracles(cfg.fwl_bin)
-  except OraclePreflightError as exc:
-    report.aborted = str(exc)
-    emit(StepResult(name="preflight", status="failed", detail=str(exc)))
+  def abort(name: str, why: str) -> SoakReport:
+    """End the cycle, saying plainly that nothing was measured."""
+    report.aborted = why
+    emit(StepResult(name=name, status="failed", detail=why))
+    _record_cycle(cfg, report)
     return report
-  # The hunt's capability is reported HERE, in the line the runbook
-  # tells the operator to read, rather than only at the hunt step
-  # 60-80 minutes later. It does not abort the cycle — the other nine
-  # steps are real measurements without it — but a cycle that cannot
-  # hunt is a degraded cycle and must say so before anyone walks away
-  # from it.
+
+  # Reachability first, and it costs seconds. Without it an
+  # unreachable box is discovered twenty minutes into a selftest, and
+  # the operator reads a timeout instead of "the VM is down".
+  if cfg.remote is not None:
+    try:
+      reach = remote_mod.probe(cfg.remote)
+    except RemoteUnavailable as exc:
+      return abort("preflight", f"REMOTE UNREACHABLE — {exc}")
+  else:
+    reach = "local (every step runs in this process)"
+
+  try:
+    pre = _dispatch(cfg, "preflight")[0]
+  except RemoteUnavailable as exc:
+    return abort("preflight", f"REMOTE UNREACHABLE — {exc}")
+  if pre.status == "failed":
+    return abort("preflight", pre.detail)
+  detail = f"{reach}; {pre.detail}"
+
+  # The hunt's capability is checked HERE, on the machine the hunt
+  # actually runs on — which since the topology split is this one, not
+  # the VM. It is reported in the line the runbook tells the operator
+  # to read rather than only at the hunt step 60-80 minutes later. It
+  # does not abort the cycle — the other steps are real measurements
+  # without it — but a cycle that cannot hunt is a degraded cycle and
+  # must say so before anyone walks away from it.
   hunt_ok, hunt_detail = hunt_capability()
   if not hunt_ok:
     detail += f"; HUNT CANNOT RUN — {hunt_detail}"
   else:
     detail += f"; {hunt_detail}"
-  emit(StepResult(name="preflight", status="ok", detail=detail))
+  pre.detail = detail
+  emit(pre)
 
-  emit(_step_regress(cfg))
-  emit(_step_selftest(cfg))
-  emit(_step_bundle(cfg))
-  emit(_step_branch_coverage(cfg))
-  for step in _steps_fuzz(cfg):
-    emit(step)
+  # Cycle-spanning state lives on the DRIVER, always. A remote step
+  # measures and returns a number; it never owns the history that
+  # number is compared against, because the history has to survive the
+  # VM being reinstalled and has to be the same history whichever box
+  # the steps ran on.
+  cycle = _bump_cycle_count(cfg)
+  previous = _read_coverage(cfg)
+
+  for name in REMOTE_STEPS:
+    if name == "coverage" and not _coverage_due(cfg, cycle):
+      emit(StepResult(
+        name="coverage", status="skipped",
+        detail=(
+          "disabled (coverage_every=0)" if cfg.coverage_every <= 0
+          else f"cycle {cycle}, runs every {cfg.coverage_every}"
+        ),
+      ))
+      continue
+    try:
+      steps = _dispatch(cfg, name, previous)
+    except RemoteUnavailable as exc:
+      return abort(name, f"REMOTE UNREACHABLE — {exc}")
+    for step in steps:
+      if step.name == "coverage" and "uncovered" in step.data:
+        _write_coverage(cfg, int(step.data["uncovered"]))
+      emit(step)
+
   emit(_step_hunt(cfg))
   emit(_step_tune(cfg))
   _record_cycle(cfg, report)
   return report
+
+
+def _coverage_due(cfg: SoakConfig, cycle: int) -> bool:
+  """Whether the every-Nth branch-coverage sweep runs this cycle."""
+  if cfg.coverage_every <= 0:
+    return False
+  return cycle % cfg.coverage_every == 0
 
 
 def _record_cycle(cfg: SoakConfig, report: SoakReport) -> None:
@@ -316,22 +553,24 @@ def _record_cycle(cfg: SoakConfig, report: SoakReport) -> None:
   The shell version left only free text in log files, so the daily
   digest had to grep for 'FAIL'. A JSONL record per cycle means the
   digest reads data instead of guessing at prose.
+
+  `cadence_minutes` goes in because the digest cannot otherwise tell a
+  quiet weekend from an absent one: with the driver on the host, a
+  suspended or rebooted workstation produces no cycles at all, and a
+  file with four records in it looks exactly like a soak that ran four
+  times on purpose.
   """
   day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
   path = cfg.state_dir / day / "cycles.jsonl"
   path.parent.mkdir(parents=True, exist_ok=True)
   record = {
     "started": report.started,
+    "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     "aborted": report.aborted,
     "findings": report.findings,
-    "steps": [
-      {
-        "name": s.name, "status": s.status,
-        "seconds": round(s.seconds, 1), "detail": s.detail,
-        "findings": s.findings,
-      }
-      for s in report.steps
-    ],
+    "topology": report.topology,
+    "cadence_minutes": cfg.cadence_minutes,
+    "steps": [s.to_dict() for s in report.steps],
   }
   with path.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(record) + "\n")
@@ -580,7 +819,9 @@ def _bump_cycle_count(cfg: SoakConfig) -> int:
   return n
 
 
-def _step_branch_coverage(cfg: SoakConfig) -> StepResult:
+def _step_branch_coverage(
+  cfg: SoakConfig, previous: int | None = None,
+) -> StepResult:
   """Report the coverage DELTA, not just another pass/fail.
 
   Every other step in this cycle answers yes or no, so a weekend of
@@ -597,19 +838,16 @@ def _step_branch_coverage(cfg: SoakConfig) -> StepResult:
   same XDP action required) has to hold: without it the map is a
   confident description of a program that may not be the one the
   compiler emits.
+
+  `previous` is passed IN rather than read from disk. The comparison
+  spans cycles, so it belongs to the driver: with the privileged half
+  of the cycle running on a VM, a delta computed from the VM's own
+  state would silently restart at "no previous cycle" the first time
+  the box was reinstalled, and would disagree with the host's history
+  for as long as both existed. The measured number comes back in
+  `data["uncovered"]` and the driver stores it.
   """
   def go() -> StepResult:
-    if cfg.coverage_every <= 0:
-      return StepResult(
-        name="coverage", status="skipped",
-        detail="disabled (coverage_every=0)",
-      )
-    cycle = _bump_cycle_count(cfg)
-    if cycle % cfg.coverage_every:
-      return StepResult(
-        name="coverage", status="skipped",
-        detail=f"cycle {cycle}, runs every {cfg.coverage_every}",
-      )
     roots = _selftest_corpora(cfg)
     if not roots:
       return StepResult(
@@ -635,32 +873,33 @@ def _step_branch_coverage(cfg: SoakConfig) -> StepResult:
       f"{measured}/{total} cases measured; "
       f"parity {tally.parity_checked}/{measured}"
     )
-    previous = _read_coverage(cfg)
     if previous is not None:
       delta = uncovered - previous
       detail += (
         f"; delta {delta:+d} vs previous cycle"
         if delta else "; delta 0 — no branch moved this cycle"
       )
-    _write_coverage(cfg, uncovered)
+    data = {"uncovered": uncovered, "measured": measured, "cases": total}
     if broken:
       # Parity is the control arm. If it breaks, the coverage number
       # describes a program the compiler did not emit, and reporting
       # it as a measurement would be worse than reporting nothing.
       names = ", ".join(c.path.name for c in broken[:4])
       return StepResult(
-        name="coverage", status="failed",
+        name="coverage", status="failed", data=data,
         detail=f"{detail} — INSTRUMENT UNSOUND on: {names}",
       )
     if tally.parity_checked != measured:
       return StepResult(
-        name="coverage", status="failed",
+        name="coverage", status="failed", data=data,
         detail=(
           f"{detail} — {measured - tally.parity_checked} case(s) "
           "measured without a control run"
         ),
       )
-    return StepResult(name="coverage", status="ok", detail=detail)
+    return StepResult(
+      name="coverage", status="ok", detail=detail, data=data
+    )
   return _timed("coverage", go)
 
 

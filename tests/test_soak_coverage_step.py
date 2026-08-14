@@ -67,33 +67,51 @@ def test_step_reports_the_uncovered_count(tmp_path, monkeypatch):
   _patch_measure(monkeypatch, _Tally(
     93, [_Case("a", "measured")] * 900, 900, 900
   ))
-  step = engine._step_branch_coverage(cfg)
+  step = engine._step_branch_coverage(cfg, None)
   assert step.status == "ok"
   assert "93 branch outcome(s) never taken" in step.detail
   assert "900/900 cases measured" in step.detail
 
 
 def test_second_cycle_reports_a_delta(tmp_path, monkeypatch):
-  """A cycle that moves no branches is a signal in itself."""
+  """A cycle that moves no branches is a signal in itself.
+
+  The previous count is passed IN. It spans cycles, so it belongs to
+  the driver — a step executed on another machine must not be the
+  keeper of the history its own result is judged against.
+  """
   cfg = _cfg(tmp_path)
-  _patch_measure(monkeypatch, _Tally(
-    93, [_Case("a", "measured")] * 900, 900, 900
-  ))
-  engine._step_branch_coverage(cfg)
   _patch_measure(monkeypatch, _Tally(
     80, [_Case("a", "measured")] * 900, 900, 900
   ))
-  step = engine._step_branch_coverage(cfg)
+  step = engine._step_branch_coverage(cfg, 93)
   assert "delta -13 vs previous cycle" in step.detail
 
 
 def test_an_unmoved_delta_says_so_explicitly(tmp_path, monkeypatch):
   cfg = _cfg(tmp_path)
-  tally = _Tally(93, [_Case("a", "measured")] * 900, 900, 900)
-  _patch_measure(monkeypatch, tally)
-  engine._step_branch_coverage(cfg)
-  step = engine._step_branch_coverage(cfg)
+  _patch_measure(monkeypatch, _Tally(
+    93, [_Case("a", "measured")] * 900, 900, 900
+  ))
+  step = engine._step_branch_coverage(cfg, 93)
   assert "no branch moved this cycle" in step.detail
+
+
+def test_the_measured_count_travels_in_data(tmp_path, monkeypatch):
+  """The number has to survive a JSON round trip to another machine.
+
+  The delta the operator reads is prose; the driver needs the integer,
+  and it needs it from a step that may have run over ssh.
+  """
+  cfg = _cfg(tmp_path)
+  _patch_measure(monkeypatch, _Tally(
+    74, [_Case("a", "measured")] * 900, 900, 900
+  ))
+  step = engine._step_branch_coverage(cfg, None)
+  assert step.data["uncovered"] == 74
+  again = engine.StepResult.from_dict(json.loads(json.dumps(step.to_dict())))
+  assert again.data["uncovered"] == 74
+  assert again.detail == step.detail
 
 
 def test_broken_parity_fails_the_step(tmp_path, monkeypatch):
@@ -106,7 +124,7 @@ def test_broken_parity_fails_the_step(tmp_path, monkeypatch):
   cfg = _cfg(tmp_path)
   cases = [_Case("a", "measured")] * 899 + [_Case("bad", "parity_broken")]
   _patch_measure(monkeypatch, _Tally(93, cases, 899, 899))
-  step = engine._step_branch_coverage(cfg)
+  step = engine._step_branch_coverage(cfg, None)
   assert step.status == "failed"
   assert "INSTRUMENT UNSOUND" in step.detail
   assert "bad" in step.detail
@@ -117,7 +135,7 @@ def test_measuring_without_a_control_run_fails(tmp_path, monkeypatch):
   _patch_measure(monkeypatch, _Tally(
     93, [_Case("a", "measured")] * 900, 900, 400
   ))
-  step = engine._step_branch_coverage(cfg)
+  step = engine._step_branch_coverage(cfg, None)
   assert step.status == "failed"
   assert "without a control run" in step.detail
 
@@ -127,37 +145,26 @@ def test_missing_corpus_fails_rather_than_skips(tmp_path, monkeypatch):
     kb=tmp_path / "kb", fwl_repo=tmp_path / "f", fwl_bin="fwl",
     state_dir=tmp_path / "state",
   )
-  step = engine._step_branch_coverage(cfg)
+  step = engine._step_branch_coverage(cfg, None)
   assert step.status == "failed"
   assert "no corpus" in step.detail
 
 
-def test_every_nth_cycle_schedule(tmp_path, monkeypatch):
+def test_every_nth_cycle_schedule(tmp_path):
+  """Scheduling is the driver's, so it costs no ssh round trip.
+
+  The old placement made the VM decide whether the VM should run —
+  which meant a skipped cycle still paid for a connection and a
+  process, and the counter lived on the machine that gets reinstalled.
+  """
   cfg = _cfg(tmp_path, coverage_every=3)
-  _patch_measure(monkeypatch, _Tally(
-    93, [_Case("a", "measured")] * 10, 10, 10
-  ))
-  statuses = [
-    engine._step_branch_coverage(cfg).status for _ in range(4)
-  ]
-  assert statuses == ["skipped", "skipped", "ok", "skipped"]
+  due = [engine._coverage_due(cfg, n) for n in (1, 2, 3, 4, 6)]
+  assert due == [False, False, True, False, True]
 
 
-def test_disabled_is_a_declared_skip(tmp_path):
+def test_disabled_is_never_due(tmp_path):
   cfg = _cfg(tmp_path, coverage_every=0)
-  step = engine._step_branch_coverage(cfg)
-  assert step.status == "skipped"
-  assert "disabled" in step.detail
-
-
-def test_the_count_persists_across_cycles(tmp_path, monkeypatch):
-  cfg = _cfg(tmp_path)
-  _patch_measure(monkeypatch, _Tally(
-    42, [_Case("a", "measured")] * 10, 10, 10
-  ))
-  engine._step_branch_coverage(cfg)
-  saved = json.loads(engine._coverage_file(cfg).read_text())
-  assert saved == {"uncovered": 42}
+  assert not any(engine._coverage_due(cfg, n) for n in range(1, 10))
 
 
 class _Rng:

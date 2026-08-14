@@ -15,6 +15,14 @@ from harness.soak import engine
 
 
 def _cfg(tmp_path: Path, **kw) -> engine.SoakConfig:
+  """A config whose state never escapes the test.
+
+  `state_dir` is always set: an ABORTED cycle writes its record now
+  (a weekend with no cycles and a weekend whose cycles all aborted
+  must not look identical), so a config left on the default would
+  write into `.state/soak` inside the working tree.
+  """
+  kw.setdefault("state_dir", tmp_path / "state")
   return engine.SoakConfig(
     kb=tmp_path / "kb", fwl_repo=tmp_path / "f", fwl_bin="fwl", **kw
   )
@@ -346,12 +354,18 @@ def test_run_cycle_streams_each_step_as_it_finishes(
   monkeypatch.setattr(engine, "hunt_capability", lambda: (True, "hunt OK"))
   for name in (
     "_step_regress", "_step_selftest", "_step_bundle",
-    "_step_branch_coverage", "_step_hunt", "_step_tune",
+    "_step_hunt", "_step_tune",
   ):
     monkeypatch.setattr(
       engine, name,
       lambda cfg, _n=name: engine.StepResult(name=_n, status="ok"),
     )
+  monkeypatch.setattr(
+    engine, "_step_branch_coverage",
+    lambda cfg, previous=None: engine.StepResult(
+      name="_step_branch_coverage", status="ok"
+    ),
+  )
   monkeypatch.setattr(engine, "_steps_fuzz", lambda cfg: [])
   seen = []
   report = engine.run_cycle(cfg, on_step=seen.append)

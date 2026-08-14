@@ -16,6 +16,7 @@ surface is stable while implementation lands.
 """
 from __future__ import annotations
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -34,6 +35,10 @@ from .selftest import artifact as selftest_artifact
 from .selftest import writes as selftest_writes
 from .selftest.engine import KNOWN_RED_FILE
 from .soak import SoakConfig, run_cycle
+from .soak import remote as remote_soak
+from .soak.engine import STEP_NAMES, local_steps
+from .soak.engine import StepResult as SoakStepResult
+from .soak.remote import RemoteHost
 from .soak.report import build_digest, mail_digest
 from .strategies import (
   boundary_probing, conntrack_lifecycle, metamorphic, nat_conntrack,
@@ -891,10 +896,41 @@ def kb_theories(kb: Path, status: str | None) -> None:
   help="Probability that a cycle's hunt is aimed at the product "
        "(--focus daemon-wiring) rather than at the compiler.",
 )
+@click.option(
+  "--remote", default=None,
+  help="[user@]host that has root and a working BPF_PROG_RUN. With "
+       "it, the privileged steps run there over ssh and the hunt runs "
+       "HERE, where the credential is. Without it every step runs in "
+       "this process, which needs root here.",
+)
+@click.option(
+  "--remote-key", default=None,
+  help="ssh identity for --remote (default: ~/.ssh/id_ed25519_targets "
+       "when it exists).",
+)
+@click.option(
+  "--remote-hone", default="/opt/f-hone", show_default=True,
+  help="Staged f-hone root on the remote.",
+)
+@click.option(
+  "--remote-fwl-repo", default="/opt/f", show_default=True,
+  help="Staged f repo on the remote.",
+)
+@click.option(
+  "--remote-kb", default="/opt/f-knowlege-base", show_default=True,
+  help="Staged knowledge base on the remote.",
+)
+@click.option(
+  "--cadence-minutes", default=90, show_default=True,
+  help="How often the driver is scheduled. Recorded with each cycle "
+       "so the digest can tell a quiet weekend from an absent one.",
+)
 def soak(
   kb: Path, fwl_repo: Path, target: Path | None, fwl_bin: str | None,
   model: str, hunt_turns: int, budget_usd: float, state_dir: Path,
-  coverage_every: int, daemon_hunt_share: float,
+  coverage_every: int, daemon_hunt_share: float, remote: str | None,
+  remote_key: str | None, remote_hone: str, remote_fwl_repo: str,
+  remote_kb: str, cadence_minutes: int,
 ) -> None:
   """One soak cycle: preflight, regress, selftest, fuzz, hunt, tune.
 
@@ -902,21 +938,41 @@ def soak(
   BPF oracle actually executes — an unprivileged soak compares one
   oracle against itself and reports a wall of green, which is worse
   than not running at all.
+
+  With `--remote` the oracle steps execute on that host and the hunt
+  executes here. That split exists because the two requirements do not
+  coexist: root with a working BPF_PROG_RUN is on the VM, and the
+  credential the `claude` CLI accepts is on the workstation.
   """
   try:
     bin_path = resolve_fwl_bin(fwl_bin)
   except FwlNotFound as exc:
-    _console.print(f"[red]{exc}[/red]")
-    sys.exit(1)
+    if remote is None:
+      _console.print(f"[red]{exc}[/red]")
+      sys.exit(1)
+    # With a remote, `fwl` is only needed on the far side. Saying so
+    # beats refusing to start on a host that never runs an oracle.
+    bin_path = "fwl"
+
+  host = None
+  if remote is not None:
+    host = RemoteHost.parse(
+      remote,
+      key=remote_key or remote_soak.default_key(),
+      hone=remote_hone, fwl_repo=remote_fwl_repo, kb=remote_kb,
+      hone_bin=f"{remote_hone.rstrip('/')}/.venv/bin/hone",
+    )
 
   cfg = SoakConfig(
     kb=kb, fwl_repo=fwl_repo, fwl_bin=bin_path, target=target,
     model=model, daily_budget_usd=budget_usd, hunt_turns=hunt_turns,
     state_dir=state_dir, coverage_every=coverage_every,
-    daemon_hunt_share=daemon_hunt_share,
+    daemon_hunt_share=daemon_hunt_share, remote=host,
+    cadence_minutes=cadence_minutes,
   )
+  where = host.describe() if host else f"local uid={os.geteuid()}"
   _console.print(
-    f"[bold]hone soak[/bold]  kb={kb}  fwl={fwl_repo}  uid={os.geteuid()}"
+    f"[bold]hone soak[/bold]  kb={kb}  fwl={fwl_repo}  oracles={where}"
   )
 
   def show(step) -> None:
@@ -947,6 +1003,78 @@ def soak(
   )
   if not report.ok:
     sys.exit(1)
+
+
+@main.command("soak-step")
+@click.argument("step", type=click.Choice(list(STEP_NAMES)))
+@click.option(
+  "--kb", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f-knowlege-base"), show_default=True,
+  help="Knowledge-base root.",
+)
+@click.option(
+  "--fwl-repo", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f"), show_default=True, help="FWL repo root.",
+)
+@click.option("--fwl-bin", default=None, help="Path to the fwl binary.")
+@click.option(
+  "--state-dir", type=click.Path(path_type=Path),
+  default=Path(".state/soak"), show_default=True,
+  help="Scratch state for this step. Cycle-spanning state belongs to "
+       "the driver, not here.",
+)
+@click.option(
+  "--prev-uncovered", type=int, default=None,
+  help="The driver's previous never-taken count, so the coverage step "
+       "can report the delta the operator reads.",
+)
+def soak_step(
+  step: str, kb: Path, fwl_repo: Path, fwl_bin: str | None,
+  state_dir: Path, prev_uncovered: int | None,
+) -> None:
+  """Run ONE soak step and print its result as JSON.
+
+  This is the far end of `hone soak --remote`. The driver runs on the
+  operator's workstation, where the `claude` credential is; the steps
+  that need root and a working BPF_PROG_RUN run here, where those are.
+
+  The contract with the driver is the payload, not the exit code. A
+  step that ran and FAILED still prints its JSON and exits 0 — that is
+  a measurement with a bad result and the driver reports it as one.
+  Only a step that could not run at all prints nothing, and the driver
+  treats silence as "the far side never answered" and aborts the
+  cycle. Do not "helpfully" exit non-zero on a failed step: it would
+  make a real red result indistinguishable from an unreachable host.
+  """
+  try:
+    bin_path = resolve_fwl_bin(fwl_bin)
+  except FwlNotFound as exc:
+    payload = {
+      "steps": [{
+        "name": step, "status": "failed",
+        "detail": f"fwl not found on the oracle host: {exc}",
+      }],
+      "kb": {},
+    }
+    click.echo(f"{remote_soak.PAYLOAD_MARKER} {json.dumps(payload)}")
+    return
+
+  cfg = SoakConfig(
+    kb=kb, fwl_repo=fwl_repo, fwl_bin=bin_path, state_dir=state_dir,
+  )
+  before = remote_soak.snapshot_kb(kb)
+  try:
+    results = local_steps(cfg, step, prev_uncovered)
+  except Exception as exc:  # noqa: BLE001 - a crash is still a result
+    results = [SoakStepResult(
+      name=step, status="failed",
+      detail=f"{type(exc).__name__}: {exc}",
+    )]
+  payload = {
+    "steps": [r.to_dict() for r in results],
+    "kb": remote_soak.collect_new_kb_files(kb, before),
+  }
+  click.echo(f"{remote_soak.PAYLOAD_MARKER} {json.dumps(payload)}")
 
 
 @main.command("soak-report")

@@ -1,0 +1,33 @@
+[Unit]
+Description=hone soak — 90-minute cadence
+Documentation=https://github.com/einheitdev/f-hone
+
+[Timer]
+# First fire 5 minutes after the user session comes up, then every 90
+# minutes. The cadence follows the measured cycle time (27 minutes
+# without a hunt, 40-50 with one), so the box idles between ticks —
+# which is correct: more cycles of a saturated generator buy nothing,
+# and the one number that can move (branch coverage) moves on new
+# CASES, not on new hours.
+OnStartupSec=5min
+OnUnitActiveSec=90min
+
+# Don't catch up on missed runs. The driver lives on a workstation
+# now, so "missed" means the machine was asleep — and waking to a
+# burst of backlogged hunts spends the day's budget in ten minutes.
+#
+# The cost of this is that a host outage produces NO record at all.
+# That is why `hone soak-report` counts the cycles the cadence implies
+# and names the windows with none: a short weekend has to be reported,
+# not noticed.
+Persistent=false
+
+# Drop the trigger if the previous tick is still running. The
+# service's TimeoutStartSec=3h is the per-tick ceiling; a tick
+# overshooting THAT is a problem worth catching, not papering over.
+RandomizedDelaySec=0
+
+Unit=hone-soak.service
+
+[Install]
+WantedBy=timers.target
