@@ -83,5 +83,9 @@ ExecStart=/bin/sh -c 'exec "$HONE_ROOT/f-hone/.venv/bin/hone" soak \
 # genuinely stuck tick.
 TimeoutStartSec=3h
 
-[Install]
-WantedBy=default.target
+# No [Install] section, deliberately: this unit is `static` and can
+# only be started by its timer. With one, `systemctl --user enable
+# hone-soak.service` would also run a full cycle at every login —
+# which on a workstation means a 40-minute cycle firing every time the
+# operator sits down, out of phase with the cadence the digest
+# compares against. The timer is the only thing to enable.

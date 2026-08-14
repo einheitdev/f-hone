@@ -67,7 +67,26 @@ def test_the_driver_does_not_run_as_root():
     "the unit uses no %h specifier, so it is not a user unit and the "
     "credential the hunt needs is not in scope"
   )
-  assert "WantedBy=default.target" in text
+
+
+def test_only_the_timer_can_be_enabled():
+  """The service is `static` on purpose.
+
+  With an `[Install]` section, `systemctl --user enable
+  hone-soak.service` also runs a full cycle at every login — a
+  40-minute cycle firing whenever the operator sits down, out of
+  phase with the cadence the digest compares against and quietly
+  inflating the day's hunt spend.
+  """
+  # Section headers only: the comment explaining the absence names
+  # `[Install]` too, and matching that would defeat the check.
+  service = [
+    ln.strip() for ln in SERVICE.read_text().splitlines()
+    if not ln.lstrip().startswith("#")
+  ]
+  assert "[Install]" not in service
+  assert "[Install]" in TIMER.read_text()
+  assert "WantedBy=timers.target" in TIMER.read_text()
 
 
 def test_the_driver_reaches_the_oracles_over_ssh():
