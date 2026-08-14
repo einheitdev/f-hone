@@ -518,3 +518,28 @@ def test_the_driver_probes_at_preflight(tmp_path, monkeypatch):
   )
   engine.run_cycle(_cfg(tmp_path))
   assert seen["probe"] is True
+
+
+def test_kb_writable_covers_every_directory_the_writers_use():
+  """An unlisted directory is silent in the direction that matters.
+
+  A finding written into a directory this list does not name is
+  reported as `skipped` and left on the VM — which is the loss this
+  whole transfer exists to prevent, arriving as a one-word field
+  nobody reads.
+  """
+  import inspect
+
+  from harness.kb import theories
+  from harness.knowledge import writer
+  from harness.strategies import runner as strategy_runner
+
+  sources = "\n".join(
+    inspect.getsource(m)
+    for m in (writer, theories, strategy_runner)
+  )
+  for name in ("findings", "misses", "patterns", "corpus", "theories"):
+    assert f'"{name}"' in sources or f"'{name}'" in sources
+    assert name in remote.KB_WRITABLE, (
+      f"{name}/ is written by the harness but not carried back"
+    )

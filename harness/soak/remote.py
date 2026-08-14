@@ -258,10 +258,18 @@ MAX_KB_FILES = 200
 MAX_KB_BYTES = 2_000_000
 
 # Directories under the KB that a soak step legitimately creates files
-# in. Anything else it touched is reported by name and NOT copied —
-# the host's KB is not a mirror of the VM's and must not become one by
-# accident.
-KB_WRITABLE = ("findings", "finding", "corpus", "miss", "pattern", "meta")
+# in — the exact set `knowledge/writer.py`, `strategies/runner.py` and
+# `kb/theories.py` write to. Anything else the step touched is
+# reported by name and NOT copied: the host's KB is the one of record
+# and must not become a mirror of the VM's by accident.
+#
+# Getting this list wrong is silent in the direction that matters —
+# an unlisted directory means findings written there are named and
+# dropped rather than carried — so it is pinned by a test against the
+# real KB layout.
+KB_WRITABLE = (
+  "findings", "misses", "patterns", "corpus", "theories", "meta",
+)
 
 
 def snapshot_kb(kb: Path) -> set[str]:
