@@ -63,8 +63,16 @@ would both cost and, for a map with side effects, lie. Those operands
 are counted and named as `unprobeable`, never silently dropped: an
 operand nobody measured must not read as an operand nobody needs.
 
-`else if` is refused for a structural reason: there is nowhere to put
-the probe block that is not between `else` and `if`.
+`else if` is NOT refused, and used to be. It was the largest refusal
+reason in every sweep — 6,810 condition instances, the emitter's v6
+dispatch, more than dereferences and calls together — on the ground
+that there is no statement position between `else` and `if`. That had
+stopped being true: `branches._arm` already rewrites `else if (c) S`
+into `else {hit; if (c) S }` so the arm's own counter has somewhere to
+live, and the probe goes after that counter. Only the ORDER of two
+edits at one offset had to say so, and the per-site control (the
+probe's root counters against the branch's own) is what proves it
+landed in the arm rather than beside it.
 """
 from __future__ import annotations
 

@@ -380,17 +380,193 @@ def test_a_data_end_operand_is_refused():
   assert "packet bound" in inst.unprobeable[0].reason
 
 
-def test_else_if_is_refused_structurally():
-  """There is nowhere to put a probe block that is not between `else`
-  and `if`."""
-  src = (
-    "#include <x.h>\nint f(void){\n"
-    "  if (x) { return 1; } else if (a && b) { return 2; }\n"
-    "  return 0;\n}\n"
+_ELSE_IF_SRC = (
+  "#include <x.h>\nint f(void){\n"
+  "  if (x) { return 1; } else if (a && b) { return 2; }\n"
+  "  return 0;\n}\n"
+)
+
+
+def test_else_if_is_probed():
+  """It used to be refused, and it was the biggest refusal there was.
+
+  6,810 condition instances in the last sweep, every one of them the
+  emitter's v6 dispatch — more than derefs and calls together. The
+  refusal said there is no statement position between `else` and
+  `if`, and that had stopped being true: this pass already braces an
+  `else` arm to put its own counter there.
+  """
+  inst = branches.instrument(_ELSE_IF_SRC, operands=True)
+  assert inst.operand_sites, "the else-if condition is not decomposed"
+  assert not [
+    u for u in inst.unprobeable if "else if" in u.reason
+  ], "the structural refusal is still being reported"
+
+
+def test_the_else_if_probe_is_inside_the_else_arm():
+  """Where the probe lands, not merely that one was emitted.
+
+  Spliced one edit earlier it would sit between `else` and `{`, which
+  is not a statement position at all and does not compile. Spliced
+  into the wrong arm it would compile and count the probe on inputs
+  the `else` never ran — which is the failure that looks like data.
+  """
+  inst = branches.instrument(_ELSE_IF_SRC, operands=True)
+  src = inst.source
+  else_at = src.index("else")
+  probe_at = src.index("{ // hone operand-coverage probe")
+  brace_at = src.index("{", else_at)
+  if_at = src.index("if (a && b)")
+  assert else_at < brace_at < probe_at < if_at, (
+    "the probe is not between the else arm's opening brace and the "
+    f"`if` it measures:\n{src}"
   )
-  inst = branches.instrument(src, operands=True)
-  assert not inst.operand_sites
-  assert any("else if" in u.reason for u in inst.unprobeable)
+
+
+def _run_else_if() -> list[dict]:
+  """Compile and run the instrumented else-if over every assignment.
+
+  The same argument as `_run_probe`: a structural claim about
+  generated C is a description of it, and this executes it. Here the
+  WHOLE instrumented function is compiled rather than the probe
+  fragment, because the property under test is the relationship
+  between the probe and the branch it sits in.
+  """
+  clang = shutil.which("clang") or shutil.which("cc")
+  if clang is None:
+    pytest.skip("no C compiler: the else-if probe went unproven")
+  inst = branches.instrument(_ELSE_IF_SRC, operands=True)
+  names = ["x", "a", "b"]
+  body = inst.source[inst.source.index("int f(void)"):]
+  plain = _ELSE_IF_SRC[_ELSE_IF_SRC.index("int f(void)"):]
+  for i, name in enumerate(names):
+    body = re.sub(rf"\b{re.escape(name)}\b", f"f_{i}()", body)
+    plain = re.sub(rf"\b{re.escape(name)}\b", f"f_{i}()", plain)
+  plain = plain.replace("int f(void)", "int g(void)", 1)
+  decls = "".join(
+    f"int v_{i}; int n_{i}; "
+    f"static int f_{i}(void) {{ n_{i}++; return v_{i}; }}\n"
+    for i, _ in enumerate(names)
+  )
+  program = f"""
+#include <stdio.h>
+typedef unsigned long long __u64;
+__u64 {branches.COVERAGE_ARRAY}[{inst.slots}];
+{decls}
+{body}
+{plain}
+int main(void) {{
+  for (int mask = 0; mask < {1 << len(names)}; mask++) {{
+{"".join(f"    v_{i} = (mask >> {i}) & 1;" for i in range(len(names)))}
+    for (int s = 0; s < {inst.slots}; s++) {branches.COVERAGE_ARRAY}[s] = 0;
+{"".join(f"    n_{i} = 0;" for i in range(len(names)))}
+    int got = f();
+{"".join(f"    int e_{i} = n_{i};" for i in range(len(names)))}
+{"".join(f"    n_{i} = 0;" for i in range(len(names)))}
+    int want = g();
+    printf("%d %d %d", mask, got, want);
+{"".join(f'    printf(" %d", e_{i});' for i in range(len(names)))}
+    for (int s = 0; s < {inst.slots}; s++)
+      printf(" %llu", {branches.COVERAGE_ARRAY}[s]);
+    printf("\\n");
+  }}
+  return 0;
+}}
+"""
+  with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / "elseif.c"
+    src.write_text(program)
+    binary = Path(tmp) / "elseif"
+    subprocess.run(
+      [clang, "-O0", "-w", str(src), "-o", str(binary)], check=True,
+      capture_output=True,
+    )
+    out = subprocess.run(
+      [str(binary)], check=True, capture_output=True, text=True
+    ).stdout
+  rows = []
+  for line in out.splitlines():
+    parts = [int(v) for v in line.split()]
+    rows.append({
+      "values": {n: (parts[0] >> i) & 1 for i, n in enumerate(names)},
+      "got": parts[1],
+      "want": parts[2],
+      "evals": dict(zip(names, parts[3:3 + len(names)])),
+      "counters": parts[3 + len(names):],
+      "inst": inst,
+    })
+  return rows
+
+
+def test_the_else_if_probe_does_not_change_what_the_function_returns():
+  """The parity arm, in miniature and exhaustive.
+
+  The corpus sweep runs every case uninstrumented as well and demands
+  the same XDP action. This is that control over all 2^3 inputs of a
+  three-operand else-if, where an instrument spliced into the wrong
+  arm shows up as a different answer rather than as a different count.
+  """
+  for row in _run_else_if():
+    assert row["got"] == row["want"], (
+      f"instrumented f() returned {row['got']} and the original "
+      f"returned {row['want']} for {row['values']}"
+    )
+
+
+def test_the_else_if_root_counter_equals_its_branch_counter():
+  """The per-site control, on the arm that used to have no probe.
+
+  The probe's root is the same predicate the `if` tests, evaluated in
+  the same scope. If the two disagree the probe is running on inputs
+  the branch does not — which is exactly what a probe hoisted OUT of
+  the else arm would do, and it would look like coverage rather than
+  like a bug.
+  """
+  rows = _run_else_if()
+  inst = rows[0]["inst"]
+  branch = [
+    s for s in inst.sites if s.condition == "a && b"
+  ]
+  assert len(branch) == 1, "the else-if branch site went missing"
+  bslot = 2 * branch[0].index
+  root = [s for s in inst.operand_sites if s.depth == 0]
+  assert len(root) == 1
+  rslot = inst.operand_base + 2 * root[0].index
+  for row in rows:
+    for arm in (0, 1):
+      assert row["counters"][bslot + arm] == \
+        row["counters"][rslot + arm], (
+          f"branch and probe disagree on arm {arm} for "
+          f"{row['values']}: {row['counters']}"
+        )
+
+
+def test_the_else_if_probe_mirrors_the_branch_evaluation_for_evaluation():
+  """`b` moves only where the real else-if would have read it.
+
+  Both a probe outside the else arm and a flat one inside it would
+  over-report here, and over-reporting coverage is worse than none:
+  it retires a row of the backlog that nothing has actually tested.
+
+  The whole function is compiled, so each operand is evaluated TWICE
+  where it is reached — once by the probe and once by the untouched
+  `if`. That is the instrument's design and the reason an operand
+  with a call or a dereference in it is refused; asserting the exact
+  factor of two is what says the probe short-circuits identically to
+  the condition it mirrors, rather than merely often enough.
+  """
+  rows = _run_else_if()
+  inst = rows[0]["inst"]
+  leaves = {s.text: s for s in inst.operand_sites if s.depth}
+  for row in rows:
+    for name in ("a", "b"):
+      slot = inst.operand_base + 2 * leaves[name].index
+      moved = row["counters"][slot] + row["counters"][slot + 1]
+      assert row["evals"][name] == 2 * moved, (
+        f"{name}: counted {moved}, evaluated "
+        f"{row['evals'][name]} (expected exactly twice the count), "
+        f"for {row['values']}"
+      )
 
 
 def test_a_refusal_is_never_silent():

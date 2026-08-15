@@ -420,23 +420,51 @@ def instrument(c_source: str, operands: bool = False) -> Instrumented:
   )
 
 
+# `else` immediately before this `if`, as a WORD.
+#
+# `.endswith("else")` would also match an identifier called
+# `otherwise_else`, and this decision changes where a statement is
+# spliced — so it is a token test.
+_ELSE_BEFORE = re.compile(r"(?:^|[^A-Za-z0-9_$])else\s*$")
+
+# Sort key that puts an `else if`'s probe AFTER the brace the enclosing
+# arm's counter opened, instead of before it.
+#
+# `_apply` orders non-closing edits at one offset by ascending `seq`,
+# and the ordinary probe uses -2 so it lands first. For an `else if`
+# there is a second edit at the identical offset: `_arm` has already
+# rewritten `else if (c) S` into `else {hit; if (c) S }`, because the
+# arm did not start with `{`. That synthesised brace is what creates
+# the statement position this pass used to say did not exist — the
+# probe has to go after `hit;` and before the `if`, which is what a
+# seq larger than every `if`'s gives it. Anything else would splice
+# the probe between `else` and `{`, where it is not a statement at
+# all.
+_ELSE_IF_PROBE_SEQ = 1 << 30
+
+
+def _is_else_if(src: str, at: int) -> bool:
+  """True when the `if` at `at` is the body of an `else`."""
+  return _ELSE_BEFORE.search(src[:at]) is not None
+
+
 def _emit_operand_probes(
   src: str, probes: list, base: int, edits: list, op_sites: list,
   unprobeable: list,
 ) -> None:
-  """Insert one probe block before each decomposable `if`."""
+  """Insert one probe block before each decomposable `if`.
+
+  `else if` used to be refused here, and it was the largest single
+  refusal reason in every sweep — 6,810 condition instances, all of
+  them the emitter's v6 dispatch. The refusal was structural and the
+  structure was already gone: this pass braces an `else` arm that does
+  not start with `{` in order to put its counter there, so by the time
+  the probe is spliced the position between `else {` and `if` exists.
+  Only the ORDER of two edits at one offset had to say so.
+  """
   from . import operands as operands_mod
 
   for at, site in probes:
-    # `else if` has nowhere to put a probe block that is not between
-    # `else` and `if`. Refused structurally rather than
-    # mis-instrumented.
-    if src[:at].rstrip().endswith("else"):
-      unprobeable.append(operands_mod.Unprobeable(
-        condition=site.condition, line=site.line,
-        reason="`else if` — no statement position before the `if`",
-      ))
-      continue
     text, sites, refused = operands_mod.probe_block(
       site.condition, base + 2 * len(op_sites), site.line
     )
@@ -451,7 +479,11 @@ def _emit_operand_probes(
         index=offset + one.index, text=one.text, depth=one.depth,
         condition=one.condition, line=one.line,
       ))
-    edits.append(_Edit(offset=at, text=text, seq=-2, closing=False))
+    edits.append(_Edit(
+      offset=at, text=text,
+      seq=_ELSE_IF_PROBE_SEQ if _is_else_if(src, at) else -2,
+      closing=False,
+    ))
 
 
 def _instrument_if(
