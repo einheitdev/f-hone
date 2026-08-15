@@ -772,3 +772,33 @@ def test_regress_says_nothing_when_every_declaration_is_attributed(
   step = engine._step_regress(cfg)
   assert step.status == "ok"
   assert "UNATTRIBUTED" not in step.detail
+
+
+def test_the_hunt_is_the_last_measured_step_of_a_cycle():
+  """The reproducer gate closes at the END of the hunt, and that is
+  only SUFFICIENT because nothing measured runs after it.
+
+  Everything the hunt writes into the corpus is read first by the NEXT
+  cycle's `regress` and `selftest`, so a declaration written before
+  the hunt step returns has cost nobody a measurement. Move the hunt
+  ahead of `regress` — or add a measuring step after it — and the gate
+  becomes a check that notices a cycle too late, which is the thing it
+  was built instead of.
+
+  So this pins the ORDER, not a behaviour: the premise of the design
+  is a fact about `run_cycle`, and a refactor that breaks it would
+  otherwise break it silently.
+  """
+  import inspect
+  src = inspect.getsource(engine.run_cycle)
+  hunt_at = src.index("_step_hunt(cfg)")
+  remote_at = src.index("for name in REMOTE_STEPS")
+  assert remote_at < hunt_at, (
+    "the hunt must run after every step that BASELINES the corpus"
+  )
+  # `tune` may follow it — it only reads the knowledge base and
+  # measures nothing about the compiler.
+  after = src[hunt_at:]
+  assert "_step_regress" not in after
+  assert "_step_selftest" not in after
+  assert "_dispatch" not in after
