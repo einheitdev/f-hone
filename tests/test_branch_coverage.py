@@ -42,7 +42,8 @@ def test_deletes_nothing():
 def test_condition_text_is_untouched():
   # The reason this matters is specific to BPF: the verifier narrows a
   # packet pointer only when the branch tests the comparison directly.
-  src = PRELUDE + "int f(void) { if ((void *)(eth + 1) <= data_end) { g(); } }\n"
+  src = PRELUDE + (
+    "int f(void) { if ((void *)(eth + 1) <= data_end) { g(); } }\n")
   out, _ = _sites(src)
   assert "if ((void *)(eth + 1) <= data_end)" in out
 
