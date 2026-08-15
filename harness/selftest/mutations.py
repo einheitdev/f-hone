@@ -268,6 +268,28 @@ CATALOGUE: tuple[Mutation, ...] = (
     oracle="bpf",
     requires="nat",
   ),
+  # Round 14's positive control for the near-miss corpus, and the
+  # reason that corpus exists. `in lo..hi` is emitted as two
+  # comparisons threaded through `&&`, and operand coverage found the
+  # UPPER one had never decided false in any program: every corpus
+  # case sent a value inside the range or one below it. A compiler
+  # that emitted only the lower bound would therefore have passed the
+  # entire corpus — 5000..6000 with the ceiling deleted still matches
+  # every case that only ever sends 5500.
+  #
+  # One anchor covers ports, VLAN ids and ICMP types: `_emit_port_in`
+  # is the only range emitter in the file.
+  Mutation(
+    id="range_upper_bound_dropped",
+    description="`in lo..hi` emits only the lower bound — every value "
+                "above the range matches too",
+    target="emitter.py",
+    find='return f"({c_field} >= {operand.lo} && '
+         '{c_field} <= {operand.hi})"',
+    replace='return f"({c_field} >= {operand.lo})"',
+    oracle="bpf",
+    requires="range_match",
+  ),
   Mutation(
     id="vlan_priority_off_by_one_shift",
     description="pkt.vlan_priority shifts by 12 instead of 13 — the "

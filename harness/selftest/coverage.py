@@ -158,6 +158,11 @@ FEATURES: dict[str, tuple[str, Probe]] = {
       kw in _source(doc) for kw in ("def ", "chain ")
     ),
   ),
+  "range_match": (
+    "matches a field against an `in lo..hi` range, whose upper bound "
+    "only a packet ABOVE the range can decide",
+    lambda doc, raw: ".." in _source(doc),
+  ),
   "multi_packet": (
     "runs more than one packet through one loaded program",
     lambda doc, raw: isinstance(doc.get("sequence"), list)
