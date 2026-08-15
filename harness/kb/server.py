@@ -239,10 +239,55 @@ def build_server(kb_root: Path, *, ledger: TheoryLedger | None = None):
   async def record_theory(args: dict[str, Any]) -> dict[str, Any]:
     return apply_record_theory(kb_root, args, index=index, ledger=ledger)
 
+  @tool(
+    "declare_red",
+    "Declare a corpus case that FAILS ON PURPOSE, naming the finding "
+    "it reproduces. Call this in the same breath as writing the .pkt "
+    "— a reproducer for an open finding is evidence and must keep "
+    "failing, but an UNDECLARED failure makes the whole corpus "
+    "unusable as a baseline, and the selftest then refuses to measure "
+    "detection at all. One undeclared case costs the entire cycle its "
+    "detection number. This does not make the case pass and does not "
+    "hide it: every case written during this hunt is re-run at the "
+    "end on the host with both oracles, and a declaration for a case "
+    "that PASSES is withdrawn and reported.",
+    _schema({
+      "case": {
+        "type": "string",
+        "description": "The .pkt filename (or its path under the kb).",
+      },
+      "finding": {
+        "type": "string",
+        "description": (
+          "The finding it reproduces, as `finding/<id>`. Write the "
+          "finding first if there is not one yet — a red case nobody "
+          "has written up is as likely to be a wrong expectation as a "
+          "real bug."
+        ),
+      },
+      "why": {
+        "type": "string",
+        "description": (
+          "What makes this entry stale: the change that would make "
+          "the case start passing."
+        ),
+      },
+    }, ["case", "finding"]),
+  )
+  async def declare_red(args: dict[str, Any]) -> dict[str, Any]:
+    from ..reproducers import declare
+    _, message = declare(
+      kb_root,
+      str(args.get("case", "")),
+      str(args.get("finding", "")),
+      str(args.get("why", "")),
+    )
+    return _text(message)
+
   return create_sdk_mcp_server(
     name=SERVER_NAME,
     version="1.0.0",
-    tools=[search, read, theories, record_theory],
+    tools=[search, read, theories, record_theory, declare_red],
   )
 
 
@@ -255,7 +300,9 @@ def tool_names(server_key: str = SERVER_NAME) -> list[str]:
   """
   return [
     f"mcp__{server_key}__{name}"
-    for name in ("search", "read", "theories", "record_theory")
+    for name in (
+      "search", "read", "theories", "record_theory", "declare_red",
+    )
   ]
 
 

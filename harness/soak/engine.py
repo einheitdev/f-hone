@@ -1324,8 +1324,68 @@ def _pick_focus(cfg: SoakConfig, rng=None) -> str | None:
   return rng.choice(_COMPILER_FOCI)
 
 
+def _gate_verifier(cfg: SoakConfig):
+  """The verifier the reproducer gate should use for this cycle.
+
+  Remote when there is one. The gate runs in the hunt's process, on
+  the workstation, and the workstation cannot run the BPF oracle at
+  all — so a case that asserts only what the compiled program does
+  passes here and would be called green by a local verdict. That is
+  not a smaller version of the right answer, it is the wrong one: it
+  would withdraw a correct declaration.
+  """
+  if cfg.remote is not None:
+    return remote_mod.remote_verifier(cfg.remote)
+  from ..reproducers import local_verifier
+  return local_verifier(cfg.fwl_bin)
+
+
+def _gate_detail(recon) -> tuple[str, bool]:
+  """Render a reconciliation for the hunt step; say if it is red.
+
+  A gate that declared a case still fails the step. The declaration
+  buys the NEXT cycle its measurement — it does not buy this hunt
+  silence, and the whole point of writing the entry automatically is
+  lost if doing so also makes the omission invisible.
+  """
+  from .. import reproducers as rp
+
+  summary = recon.summary()
+  if not summary:
+    return "", False
+  parts = [summary]
+  problems = recon.problems
+  for out in problems[:4]:
+    if out.status == rp.RED_UNDECLARED:
+      parts.append(
+        f"UNDECLARED RED: {out.name} fails ({out.detail}) and the hunt "
+        f"left no KNOWN_RED entry. Declared as {out.finding}"
+        + (
+          " — nothing in the knowledge base names this case, so it "
+          "asserts a measurement and not a finding"
+          if out.finding == rp.UNATTRIBUTED else ""
+        )
+      )
+    elif out.status == rp.GREEN_DECLARED:
+      parts.append(
+        f"WRONGLY DECLARED: {out.name} was declared red and PASSES "
+        f"({out.detail}). Declaration withdrawn"
+      )
+    else:
+      parts.append(f"BROKEN CASE: {out.name} — {out.detail}")
+  return "; ".join(parts), bool(problems)
+
+
 def _step_hunt(cfg: SoakConfig) -> StepResult:
-  """Run the agentic hunt, gated on the day's spend."""
+  """Run the agentic hunt, gated on the day's spend.
+
+  The hunt is the last measured step of a cycle, and everything it
+  writes into the knowledge-base corpus is read by the NEXT cycle's
+  `regress` and `selftest`. That is why the reproducer gate closes
+  here: a red case declared before this step returns has cost nobody a
+  measurement, and the same case noticed a cycle later has cost the
+  most expensive step in the soak its entire number.
+  """
   def go() -> StepResult:
     # Checked here as well as at preflight, because the answer names
     # the fix and the SDK's own failure does not: an unauthenticated
@@ -1344,7 +1404,13 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
       )
     import asyncio
     from ..agents.pod import hunt as _hunt
+    from ..reproducers import Gate
 
+    # Opened BEFORE the hunt and closed after it, so the gate is
+    # answerable for exactly the cases this hunt wrote rather than for
+    # every red case in the corpus. Re-litigating standing
+    # declarations on every cycle is how a check becomes noise.
+    gate = Gate(cfg.kb)
     focus = _pick_focus(cfg)
     result = asyncio.run(_hunt(
       kb_root=cfg.kb,
@@ -1367,6 +1433,24 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
       f"cost=${result.total_cost_usd:.4f} "
       f"prior_context={result.context_items}"
     )
+    # The reproducer gate. It runs before any of the accounting below
+    # can return early: a hunt that lost a theory AND left a red case
+    # undeclared must not have the second one skipped because of the
+    # first.
+    gate_red = False
+    try:
+      recon = gate.close(_gate_verifier(cfg))
+    except RemoteUnavailable as exc:
+      gate_red = True
+      detail += (
+        f" — REPRODUCER GATE COULD NOT VERIFY: {exc} Anything this "
+        "hunt wrote is undeclared and unchecked; the next cycle's "
+        "selftest will refuse its baseline if one of them is red."
+      )
+    else:
+      gate_line, gate_red = _gate_detail(recon)
+      if gate_line:
+        detail += f" — {gate_line}"
     # A record_theory CALL is not a recorded theory: a call refused by
     # the tool schema, or by a compare-and-set, persists nothing.
     # Counting calls made a hunt that wrote nothing read exactly like
@@ -1395,7 +1479,9 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
             f"refused and never retried: {lost}"
           ),
         )
-    return StepResult(name="hunt", status="ok", detail=detail)
+    return StepResult(
+      name="hunt", status="failed" if gate_red else "ok", detail=detail
+    )
   return _timed("hunt", go)
 
 

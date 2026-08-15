@@ -365,7 +365,13 @@ def hunt(
   # Lazy import — claude-code-sdk requires the `claude` CLI to be on
   # PATH and we don't want to error at module load if it isn't.
   from .agents.pod import hunt as _hunt
+  from .reproducers import Gate, local_verifier
 
+  # The reproducer gate, opened before the session and closed after
+  # it. A hunt run by hand writes reproducers exactly as a soak's hunt
+  # does, and an undeclared red case from either costs the next
+  # measurement the same amount.
+  gate = Gate(kb)
   home = remote_soak_engine.resolve_claude_home(claude_home)
   _console.print(
     f"[bold]hone hunt[/bold]  kb={kb}  target={target or '(any)'}  "
@@ -422,6 +428,42 @@ def hunt(
     _console.print(
       "  [red]no theory recorded[/red] — this hunt leaves the next one "
       "exactly where it started. The memory loop did not close."
+    )
+  try:
+    fwl_bin = resolve_fwl_bin(None)
+  except FwlNotFound as exc:
+    _console.print(
+      f"  [red bold]REPRODUCER GATE DID NOT RUN[/red bold] — {exc}. "
+      "Anything this hunt wrote is unverified and undeclared."
+    )
+  else:
+    _report_gate(gate.close(local_verifier(fwl_bin)))
+
+
+def _report_gate(recon) -> None:
+  """Print what the reproducer gate saw and wrote."""
+  from . import reproducers as rp
+
+  summary = recon.summary()
+  if not summary:
+    return
+  _console.print(f"  {summary}")
+  if recon.degraded:
+    _console.print(
+      f"  [yellow]gate DEGRADED[/yellow] — {recon.oracle}. A case that "
+      "passes here has been seen by ONE oracle, so it is reported as "
+      "unverified rather than green and no declaration is withdrawn."
+    )
+  for action in recon.actions:
+    _console.print(f"  [yellow]gate:[/yellow] {action}")
+  for out in recon.problems:
+    label = {
+      rp.RED_UNDECLARED: "UNDECLARED RED",
+      rp.GREEN_DECLARED: "WRONGLY DECLARED",
+      rp.NOT_RUN: "BROKEN CASE",
+    }.get(out.status, out.status.upper())
+    _console.print(
+      f"  [red bold]{label}[/red bold] {out.name} — {out.detail}"
     )
 
 
@@ -1124,6 +1166,77 @@ def soak_step(
   payload = {
     "steps": [r.to_dict() for r in results],
     "kb": remote_soak.collect_new_kb_files(kb, before),
+  }
+  click.echo(f"{remote_soak.PAYLOAD_MARKER} {json.dumps(payload)}")
+
+
+@main.command("verify-cases")
+@click.option("--fwl-bin", default=None, help="Path to the fwl binary.")
+@click.option(
+  "--timeout", type=float, default=900.0, show_default=True,
+  help="Ceiling for the whole verification run.",
+)
+def verify_cases(fwl_bin: str | None, timeout: float) -> None:
+  """Run .pkt cases handed in on stdin; print the verdict as JSON.
+
+  The far end of the reproducer gate. The gate runs where the hunt
+  runs — the workstation — and the workstation cannot run the BPF
+  oracle at all, so a case that only asserts something about the
+  compiled program PASSES there. A gate that believed that would
+  withdraw a correct declaration and hand the next cycle exactly the
+  red baseline it exists to prevent.
+
+  So the cases are shipped here, to the box with root and a working
+  BPF_PROG_RUN, and the answer comes back with the oracle status
+  attached. Same contract as `soak-step`: the payload is the result,
+  and a case that FAILS is a measurement, not an error.
+
+  Input on stdin is `{"files": [{"path": ..., "text": ...}]}`.
+  """
+  from . import reproducers
+
+  raw = sys.stdin.read()
+  try:
+    request = json.loads(raw or "{}")
+  except ValueError as exc:
+    click.echo(
+      f"{remote_soak.PAYLOAD_MARKER} "
+      + json.dumps({"error": f"unreadable request: {exc}"})
+    )
+    return
+  files = [
+    (str(f.get("path", "")), str(f.get("text", "")))
+    for f in request.get("files", [])
+    if f.get("path")
+  ]
+  try:
+    bin_path = resolve_fwl_bin(fwl_bin)
+  except FwlNotFound as exc:
+    click.echo(
+      f"{remote_soak.PAYLOAD_MARKER} "
+      + json.dumps({"error": f"fwl not found: {exc}"})
+    )
+    return
+  verify = reproducers.local_verifier(bin_path, timeout=timeout)
+  try:
+    verdicts, oracle, bpf_ran = verify(files)
+  except Exception as exc:  # noqa: BLE001 - the driver needs a payload
+    click.echo(
+      f"{remote_soak.PAYLOAD_MARKER} "
+      + json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+    )
+    return
+  payload = {
+    "oracle": oracle,
+    "bpf_ran": bool(bpf_ran),
+    "cases": [
+      {
+        "pkt_file": name,
+        "passed": bool(v.passed),
+        "oracles": dict(v.oracles),
+      }
+      for name, v in verdicts.items()
+    ],
   }
   click.echo(f"{remote_soak.PAYLOAD_MARKER} {json.dumps(payload)}")
 

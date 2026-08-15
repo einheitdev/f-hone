@@ -41,7 +41,7 @@ def test_tool_names_are_namespaced_the_way_claude_code_expects():
   names = kb_server.tool_names()
   assert names == [
     "mcp__kb__search", "mcp__kb__read", "mcp__kb__theories",
-    "mcp__kb__record_theory",
+    "mcp__kb__record_theory", "mcp__kb__declare_red",
   ]
   for name in names:
     assert name.startswith(f"mcp__{kb_server.SERVER_NAME}__")

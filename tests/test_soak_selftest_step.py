@@ -512,3 +512,164 @@ def test_regress_fails_when_a_declared_case_starts_passing(
   assert step.status == "failed"
   assert "STALE DECLARATION" in step.detail
   assert "agreeing wrongly" in step.detail
+
+
+# --- the reproducer gate, wired into the hunt step -------------------
+
+def _hunt_cfg(tmp_path, **kw):
+  cfg = _cfg(tmp_path, **kw)
+  (cfg.kb / "corpus" / "from_hunt").mkdir(parents=True)
+  (cfg.kb / "findings").mkdir(parents=True)
+  return cfg
+
+
+class _FakeHuntResult:
+  total_cost_usd = 0.0
+  turns = 3
+  context_items = 0
+  theory_docs_written = 1
+  theory_writes_persisted = 1
+  theory_losses: list = []
+  kb_calls = {"record_theory": 1}
+
+
+def _run_hunt_step(cfg, monkeypatch, writes, verdicts, *, bpf_ran=True):
+  """Drive `_step_hunt` with a hunt that writes `writes` and no agent."""
+  import harness.reproducers as rp
+
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda **k: (True, "ok")
+  )
+  monkeypatch.setattr(engine, "_read_spend", lambda cfg: 0.0)
+  monkeypatch.setattr(engine, "_write_spend", lambda cfg, v: None)
+  monkeypatch.setattr(engine, "_pick_focus", lambda cfg: None)
+  monkeypatch.setattr(
+    engine, "resolve_claude_home", lambda h: None
+  )
+
+  def fake_run(coro):
+    coro.close()
+    for name, body in writes.items():
+      (cfg.kb / "corpus" / "from_hunt" / name).write_text(
+        body, encoding="utf-8"
+      )
+    return _FakeHuntResult()
+
+  import asyncio
+  monkeypatch.setattr(asyncio, "run", fake_run)
+  monkeypatch.setattr(
+    engine, "_gate_verifier",
+    lambda cfg: (lambda files: (verdicts, "fake", bpf_ran)),
+  )
+  return engine._step_hunt(cfg), rp
+
+
+class _GateCase:
+  def __init__(self, passed, oracles):
+    self.passed = passed
+    self.oracles = oracles
+
+
+def test_hunt_goes_red_and_declares_an_undeclared_reproducer(
+  tmp_path, monkeypatch
+):
+  """The failure this whole gate exists for, in the step that must
+  report it: a hunt writes a red case, leaves no KNOWN_RED entry, and
+  the next cycle's selftest refuses its baseline. Declared here, one
+  step before that can happen — and the step still goes red, because
+  writing the entry buys the next cycle its measurement and nobody
+  any silence."""
+  cfg = _hunt_cfg(tmp_path)
+  step, rp = _run_hunt_step(
+    cfg, monkeypatch, {"new.pkt": "name: x\n"},
+    {"new.pkt": _GateCase(False, {"interpreter": "fail"})},
+  )
+  assert step.status == "failed"
+  assert "UNDECLARED RED" in step.detail
+  assert rp.load_declarations(cfg.kb) == {"new.pkt": rp.UNATTRIBUTED}
+
+
+def test_hunt_withdraws_a_declaration_for_a_case_that_passes(
+  tmp_path, monkeypatch
+):
+  """The other half. A declaration that does not describe a failure
+  excuses the next real failure of that case, so declaring cannot be
+  used to make an inconvenient case go quiet."""
+  cfg = _hunt_cfg(tmp_path)
+  import harness.reproducers as rp
+  (cfg.kb / "corpus" / "from_hunt" / "new.pkt").write_text(
+    "name: x\n", encoding="utf-8"
+  )
+  rp.declare(cfg.kb, "new.pkt", "finding/x", "")
+  step, rp = _run_hunt_step(
+    cfg, monkeypatch, {"new.pkt": "name: x2\n"},
+    {"new.pkt": _GateCase(True, {"interpreter": "pass", "bpf": "pass"})},
+  )
+  assert step.status == "failed"
+  assert "WRONGLY DECLARED" in step.detail
+  assert rp.load_declarations(cfg.kb) == {}
+
+
+def test_hunt_stays_green_when_its_cases_are_declared(
+  tmp_path, monkeypatch
+):
+  """A gate that fires on a correct hunt is noise, and noise is how a
+  step stops being read."""
+  cfg = _hunt_cfg(tmp_path)
+  import harness.reproducers as rp
+  (cfg.kb / "corpus" / "from_hunt" / "new.pkt").write_text(
+    "name: x\n", encoding="utf-8"
+  )
+  rp.declare(cfg.kb, "new.pkt", "finding/x", "")
+  step, _ = _run_hunt_step(
+    cfg, monkeypatch, {"new.pkt": "name: x2\n"},
+    {"new.pkt": _GateCase(False, {"interpreter": "fail"})},
+  )
+  assert step.status == "ok"
+  assert "1 red_declared" in step.detail
+
+
+def test_a_gate_that_cannot_verify_is_a_failure_not_a_pass(
+  tmp_path, monkeypatch
+):
+  """`RemoteUnavailable` from the verifier means the cases were never
+  run. Treating that as "nothing to declare" is the silent-skip
+  defect this workspace was opened to remove."""
+  cfg = _hunt_cfg(tmp_path)
+  monkeypatch.setattr(
+    engine, "hunt_capability", lambda **k: (True, "ok")
+  )
+  monkeypatch.setattr(engine, "_read_spend", lambda cfg: 0.0)
+  monkeypatch.setattr(engine, "_write_spend", lambda cfg, v: None)
+  monkeypatch.setattr(engine, "_pick_focus", lambda cfg: None)
+  monkeypatch.setattr(engine, "resolve_claude_home", lambda h: None)
+
+  def fake_run(coro):
+    coro.close()
+    (cfg.kb / "corpus" / "from_hunt" / "new.pkt").write_text(
+      "name: x\n", encoding="utf-8"
+    )
+    return _FakeHuntResult()
+
+  def boom(files):
+    raise engine.RemoteUnavailable("the box went away")
+
+  import asyncio
+  monkeypatch.setattr(asyncio, "run", fake_run)
+  monkeypatch.setattr(engine, "_gate_verifier", lambda cfg: boom)
+  step = engine._step_hunt(cfg)
+  assert step.status == "failed"
+  assert "COULD NOT VERIFY" in step.detail
+
+
+def test_the_gate_verifies_on_the_remote_when_there_is_one(tmp_path):
+  """The workstation cannot run the BPF oracle at all, and a skipped
+  oracle does not fail a case — so a local verdict there would call a
+  bpf-only reproducer green and withdraw a correct declaration."""
+  from harness.soak.remote import RemoteHost
+  cfg = _cfg(tmp_path, remote=RemoteHost.parse("worker@10.0.0.1"))
+  verifier = engine._gate_verifier(cfg)
+  assert verifier.__module__.endswith("soak.remote")
+  assert engine._gate_verifier(_cfg(tmp_path)).__module__.endswith(
+    "reproducers"
+  )

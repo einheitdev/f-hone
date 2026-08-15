@@ -91,6 +91,11 @@ def test_no_kb_tool_demands_an_optional_argument(tmp_path):
   assert schemas["search"]["required"] == ["query"]
   assert schemas["read"]["required"] == ["doc_id"]
   assert schemas["theories"]["required"] == []
+  # `declare_red` genuinely needs both: a declaration without a case
+  # names nothing, and one without a finding is the UNATTRIBUTED
+  # entry the gate writes when it has to guess. `why` is optional.
+  assert schemas["declare_red"]["required"] == ["case", "finding"]
+  assert "why" in schemas["declare_red"]["properties"]
 
 
 def _call(kb_root, ledger, **kw):

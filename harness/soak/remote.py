@@ -156,12 +156,16 @@ class RemoteHost:
     return " ".join(shlex.quote(a) for a in prefix + env + argv)
 
 
-def _run(remote: RemoteHost, command: str, timeout: float):
+def _run(
+  remote: RemoteHost, command: str, timeout: float,
+  stdin_text: str | None = None,
+):
   """Execute one ssh command, translating transport errors."""
   argv = remote.ssh_argv(command)
   try:
     return subprocess.run(
       argv, capture_output=True, text=True, timeout=timeout,
+      input=stdin_text,
     )
   except subprocess.TimeoutExpired as exc:
     raise RemoteUnavailable(
@@ -251,6 +255,68 @@ def run_step(
       f"{tail[-400:] or '(silence)'}"
     )
   return payload
+
+
+def verify_cases_argv(remote: RemoteHost) -> list[str]:
+  """The `hone verify-cases` invocation for the reproducer gate."""
+  return [remote.hone_bin, "verify-cases"]
+
+
+def remote_verifier(remote: RemoteHost, *, timeout: float = 1800.0):
+  """A `reproducers.Gate` verifier that runs the cases on the remote.
+
+  The gate runs in the hunt's process, on the workstation, where
+  `unprivileged_bpf_disabled` is set and the BPF oracle cannot run —
+  and a skipped oracle does not fail a case. So the cases go to the
+  box the corpus is actually measured on and the verdict comes back
+  from there, with the oracle status attached rather than assumed.
+
+  Raises:
+    RemoteUnavailable: the far side produced no payload. The gate must
+      not fall back to a local verdict on this path: a weaker oracle
+      answering in place of a stronger one, silently, is the defect
+      class this harness exists to find.
+  """
+  def verify(files):
+    if not files:
+      return {}, "no cases to verify", False
+    request = json.dumps({
+      "files": [{"path": rel, "text": text} for rel, text in files]
+    })
+    command = remote.wrap(verify_cases_argv(remote))
+    result = _run(remote, command, timeout, stdin_text=request)
+    payload = extract_payload(result.stdout or "")
+    if payload is None:
+      tail = ((result.stderr or "") + (result.stdout or "")).strip()
+      raise RemoteUnavailable(
+        f"verify-cases on {remote.destination} produced no result "
+        f"(rc={result.returncode}). The reproducers the hunt wrote are "
+        f"UNVERIFIED. Last output: {tail[-400:] or '(silence)'}"
+      )
+    if payload.get("error"):
+      raise RemoteUnavailable(
+        f"verify-cases on {remote.destination} refused: "
+        f"{payload['error']}"
+      )
+    verdicts = {
+      str(c.get("pkt_file", "")): _RemoteCaseVerdict(
+        pkt_file=str(c.get("pkt_file", "")),
+        passed=bool(c.get("passed")),
+        oracles=dict(c.get("oracles") or {}),
+      )
+      for c in payload.get("cases", [])
+    }
+    oracle = f"{remote.destination}: {payload.get('oracle', '?')}"
+    return verdicts, oracle, bool(payload.get("bpf_ran"))
+  return verify
+
+
+@dataclass(frozen=True)
+class _RemoteCaseVerdict:
+  """The half of a `CaseVerdict` that crosses the wire."""
+  pkt_file: str
+  passed: bool
+  oracles: dict
 
 
 # --- carrying the knowledge base back ---------------------------------

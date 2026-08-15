@@ -112,6 +112,7 @@ You have knowledge-base tools:
   mcp__kb__read <doc_id>           read one document in full
   mcp__kb__theories status=open    hypotheses a previous hunt left open
   mcp__kb__record_theory ...       write a hypothesis down; update its outcome
+  mcp__kb__declare_red ...         declare a .pkt that fails ON PURPOSE
 
 Start every hunt this way:
 1. `mcp__kb__theories status=open`. If an open theory fits the target,
@@ -141,6 +142,34 @@ Workflow per hypothesis:
    body).
 8. Promote real-bug .pkt cases to <kb>/corpus/from_hunt/<date>/ so
    the next regression run picks them up.
+9. If the case FAILS on purpose — a reproducer for a finding that is
+   still open — call `mcp__kb__declare_red` with its filename and the
+   finding id, in the same breath as writing it.
+
+WHY STEP 9 IS NOT PAPERWORK. The knowledge-base corpus is an evidence
+store, not a passing suite, so a reproducer for an open finding has to
+keep failing; deleting it to get a green run would delete the
+evidence. But a baseline with UNEXPLAINED failures cannot measure
+anything — every planted-defect mutant inherits the failure, so a
+survivor and a catch become indistinguishable, and `hone selftest`
+therefore refuses to measure detection at all against a corpus that is
+not green. One undeclared red case costs the entire detection number
+for the cycle: the most expensive measurement in the harness reports
+nothing, for a reason that has nothing to do with what it measures.
+This has happened twice.
+
+Declaring is not a way to make a failure go away, and you cannot use
+it as one. Every .pkt written or changed during this session is re-run
+when the hunt ends, on the host where BOTH oracles work, and:
+  - a red case you did not declare is declared for you, and the hunt
+    step goes RED naming it — and if no finding in the knowledge base
+    names the case, the entry says UNATTRIBUTED, which is a worse
+    result for you than declaring it yourself;
+  - a case you DID declare that turns out to pass has its declaration
+    withdrawn and the hunt step goes red for that too.
+So declare the ones that genuinely fail, file the finding they belong
+to, and delete a .pkt whose expectation was simply wrong rather than
+leaving it behind as a "reproducer" for nothing.
 
 HOW TO RUN FWL. There is no `fwl` on PATH and no virtualenv inside the
 compiler checkout. From the FWL package directory, invoke the CLI

@@ -118,3 +118,26 @@ def test_fingerprints_ignore_lock_files(tmp_path):
 
 def test_fingerprints_survive_a_missing_theories_dir(tmp_path):
   assert pod._theory_fingerprints(tmp_path) == {}
+
+
+def test_the_prompt_tells_the_agent_to_declare_a_red_reproducer():
+  """The tool exists; the agent has to be told what it is for.
+
+  A hunt that writes a reproducer and no declaration costs the next
+  cycle its entire detection number, and it has happened twice. The
+  gate makes it recoverable; this line is what makes it avoidable.
+  """
+  prompt = pod.build_system_prompt(None, [])
+  assert "mcp__kb__declare_red" in prompt
+  # And it must say why, not just what — an instruction with no cost
+  # attached is the first thing an agent under budget pressure drops.
+  assert "detection number" in prompt
+
+
+def test_the_prompt_says_declaring_is_not_a_way_to_hide_a_failure():
+  """Otherwise the fix for one defect installs another: a hunt that
+  declares everything it writes never goes red and never files a
+  finding."""
+  prompt = pod.build_system_prompt(None, [])
+  assert "withdrawn" in prompt
+  assert "UNATTRIBUTED" in prompt
