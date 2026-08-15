@@ -26,14 +26,23 @@ class _Case:
 class _Tally:
   """Stand-in for a coverage.branches.BranchTally."""
 
-  def __init__(self, uncovered, cases, measured, parity):
+  def __init__(
+    self, uncovered, cases, measured, parity,
+    operand_uncovered=5, operand_probed=64, refused=4665,
+  ):
     self._uncovered = uncovered
+    self._operand_uncovered = operand_uncovered
     self.cases = cases
     self.measured = measured
     self.parity_checked = parity
+    self.operand_hits = {f"op{i}": [1, 1] for i in range(operand_probed)}
+    self.unprobeable = {"dereferences a pointer": refused}
 
   def uncovered(self):
     return [("c", "true", "cond", 1)] * self._uncovered
+
+  def uncovered_operands(self):
+    return [("o", "false", "cond", 1)] * self._operand_uncovered
 
 
 def _cfg(tmp_path: Path, **kw) -> engine.SoakConfig:
@@ -84,7 +93,7 @@ def test_second_cycle_reports_a_delta(tmp_path, monkeypatch):
   _patch_measure(monkeypatch, _Tally(
     80, [_Case("a", "measured")] * 900, 900, 900
   ))
-  step = engine._step_branch_coverage(cfg, 93)
+  step = engine._step_branch_coverage(cfg, {"uncovered": 93})
   assert "delta -13 vs previous cycle" in step.detail
 
 
@@ -93,7 +102,7 @@ def test_an_unmoved_delta_says_so_explicitly(tmp_path, monkeypatch):
   _patch_measure(monkeypatch, _Tally(
     93, [_Case("a", "measured")] * 900, 900, 900
   ))
-  step = engine._step_branch_coverage(cfg, 93)
+  step = engine._step_branch_coverage(cfg, {"uncovered": 93})
   assert "no branch moved this cycle" in step.detail
 
 
@@ -208,3 +217,67 @@ def test_every_focus_names_a_prompt_that_exists(tmp_path):
 def test_a_share_of_zero_never_picks_the_product(tmp_path):
   cfg = _cfg(tmp_path, daemon_hunt_share=0.0)
   assert engine._pick_focus(cfg, _Rng(0.0)) in engine._COMPILER_FOCI
+
+
+def test_the_operand_count_is_reported_with_its_denominator(
+  tmp_path, monkeypatch
+):
+  """The number that can still move, and what it is out of.
+
+  The `if`-level count saturated and has read the same value every
+  cycle since; a line that cannot change carries no information. The
+  operand count is the one that can, and it is meaningless without
+  the operands probed and the condition instances refused beside it —
+  a refusal that grows silently looks exactly like coverage.
+  """
+  cfg = _cfg(tmp_path)
+  _patch_measure(monkeypatch, _Tally(
+    79, [_Case("a", "measured")] * 900, 900, 900,
+    operand_uncovered=7, operand_probed=64, refused=4665,
+  ))
+  step = engine._step_branch_coverage(cfg, None)
+  assert step.status == "ok"
+  assert "7 operand outcome(s) never taken of 128" in step.detail
+  assert "64 operands probed" in step.detail
+  assert "4665 condition instance(s) refused" in step.detail
+  assert step.data["operand_uncovered"] == 7
+  assert step.data["operand_probed"] == 64
+  assert step.data["operand_refused"] == 4665
+
+
+def test_the_operand_delta_is_separate_from_the_branch_delta(
+  tmp_path, monkeypatch
+):
+  """Two numbers that saturate at different times need two deltas.
+
+  Reporting one for both would let a moved operand hide behind an
+  unmoved branch count, which is the shape the `if`-level number is
+  already stuck in.
+  """
+  cfg = _cfg(tmp_path)
+  _patch_measure(monkeypatch, _Tally(
+    79, [_Case("a", "measured")] * 900, 900, 900, operand_uncovered=7,
+  ))
+  step = engine._step_branch_coverage(
+    cfg, {"uncovered": 79, "operand_uncovered": 37}
+  )
+  assert "delta 0 — no branch moved this cycle" in step.detail
+  assert "operand delta -30" in step.detail
+
+
+def test_no_operand_delta_against_a_cycle_that_never_measured_one(
+  tmp_path, monkeypatch
+):
+  """A state file written before this existed has no operand count.
+
+  Reporting a delta against a number nobody measured would be worse
+  than reporting none: the first cycle after the upgrade would print
+  a large, meaningless improvement.
+  """
+  cfg = _cfg(tmp_path)
+  _patch_measure(monkeypatch, _Tally(
+    79, [_Case("a", "measured")] * 900, 900, 900, operand_uncovered=7,
+  ))
+  step = engine._step_branch_coverage(cfg, {"uncovered": 93})
+  assert "operand delta" not in step.detail
+  assert "delta -14 vs previous cycle" in step.detail

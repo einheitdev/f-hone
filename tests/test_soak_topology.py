@@ -138,7 +138,9 @@ def _payloads():
     "regress": {"steps": [_ok("regress")]},
     "selftest": {"steps": [_ok("selftest")]},
     "bundle": {"steps": [_ok("bundle")]},
-    "coverage": {"steps": [_ok("coverage", uncovered=74)]},
+    "coverage": {"steps": [
+      _ok("coverage", uncovered=74, operand_uncovered=7),
+    ]},
     "fuzz": {"steps": [_ok("fuzz:truncation"), _ok("fuzz:nat_edges")]},
   }
 
@@ -288,11 +290,16 @@ def test_the_coverage_delta_is_kept_by_the_driver(tmp_path, monkeypatch):
   cfg = _cfg(tmp_path)
   engine.run_cycle(cfg)
   saved = json.loads(engine._coverage_file(cfg).read_text())
-  assert saved == {"uncovered": 74}
-  # Second cycle: the driver hands the previous count to the step.
+  assert saved == {"uncovered": 74, "operand_uncovered": 7}
+  # Second cycle: the driver hands BOTH previous counts to the step.
+  # Both, because they saturate at different times — one delta for
+  # two numbers would let a moved operand hide behind an unmoved
+  # branch count.
   engine.run_cycle(cfg)
   coverage_calls = [c for c in fake.calls if c[0] == "coverage"]
-  assert coverage_calls[-1][1] == ["--prev-uncovered", "74"]
+  assert coverage_calls[-1][1] == [
+    "--prev-uncovered", "74", "--prev-operand-uncovered", "7",
+  ]
 
 
 def test_a_skipped_coverage_cycle_costs_no_round_trip(

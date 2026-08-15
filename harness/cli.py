@@ -1066,9 +1066,17 @@ def soak(
   help="The driver's previous never-taken count, so the coverage step "
        "can report the delta the operator reads.",
 )
+@click.option(
+  "--prev-operand-uncovered", type=int, default=None,
+  help="The driver's previous never-taken OPERAND count. Separate "
+       "from --prev-uncovered because the two saturate at different "
+       "times and a delta against a number nobody measured is worse "
+       "than no delta.",
+)
 def soak_step(
   step: str, kb: Path, fwl_repo: Path, fwl_bin: str | None,
   state_dir: Path, prev_uncovered: int | None,
+  prev_operand_uncovered: int | None,
 ) -> None:
   """Run ONE soak step and print its result as JSON.
 
@@ -1102,7 +1110,12 @@ def soak_step(
   )
   before = remote_soak.snapshot_kb(kb)
   try:
-    results = local_steps(cfg, step, prev_uncovered)
+    previous = None
+    if prev_uncovered is not None:
+      previous = {"uncovered": prev_uncovered}
+      if prev_operand_uncovered is not None:
+        previous["operand_uncovered"] = prev_operand_uncovered
+    results = local_steps(cfg, step, previous)
   except Exception as exc:  # noqa: BLE001 - a crash is still a result
     results = [SoakStepResult(
       name=step, status="failed",

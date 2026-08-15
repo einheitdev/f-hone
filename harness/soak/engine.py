@@ -530,7 +530,7 @@ REMOTE_STEPS = ("regress", "selftest", "bundle", "coverage", "fuzz")
 
 
 def local_steps(
-  cfg: SoakConfig, name: str, prev_uncovered: int | None = None,
+  cfg: SoakConfig, name: str, prev_uncovered: dict | None = None,
 ) -> list[StepResult]:
   """Run one named step (or step group) in this process.
 
@@ -558,7 +558,7 @@ STEP_NAMES = (
 
 
 def _dispatch(
-  cfg: SoakConfig, name: str, prev_uncovered: int | None = None,
+  cfg: SoakConfig, name: str, prev_uncovered: dict | None = None,
 ) -> list[StepResult]:
   """Run a step here, or on the remote when one is configured.
 
@@ -572,7 +572,10 @@ def _dispatch(
     return local_steps(cfg, name, prev_uncovered)
   extra: list[str] = []
   if name == "coverage" and prev_uncovered is not None:
-    extra = ["--prev-uncovered", str(prev_uncovered)]
+    extra = ["--prev-uncovered", str(prev_uncovered["uncovered"])]
+    op_prev = prev_uncovered.get("operand_uncovered")
+    if op_prev is not None and op_prev >= 0:
+      extra += ["--prev-operand-uncovered", str(op_prev)]
   payload = remote_mod.run_step(cfg.remote, name, extra)
   steps = payload.get("steps")
   if not isinstance(steps, list) or not steps:
@@ -705,7 +708,7 @@ def run_cycle(cfg: SoakConfig, on_step=None) -> SoakReport:
       return abort(name, f"REMOTE STEP PRODUCED NO RESULT — {exc}")
     for step in steps:
       if step.name == "coverage" and "uncovered" in step.data:
-        _write_coverage(cfg, int(step.data["uncovered"]))
+        _write_coverage(cfg, step.data)
       emit(step)
 
   emit(_step_hunt(cfg))
@@ -994,7 +997,7 @@ def _bump_cycle_count(cfg: SoakConfig) -> int:
 
 
 def _step_branch_coverage(
-  cfg: SoakConfig, previous: int | None = None,
+  cfg: SoakConfig, previous: dict | None = None,
 ) -> StepResult:
   """Report the coverage DELTA, not just another pass/fail.
 
@@ -1034,8 +1037,19 @@ def _step_branch_coverage(
       _sys.path.insert(0, src)
     from ..coverage import branches
 
-    tally = branches.measure_corpus(roots)
+    # `operands=True` resolves INSIDE each condition, which is what
+    # gives this step a number that can still move. The `if`-level
+    # count has read the same value every cycle since the generators
+    # saturated, and a line that cannot change carries no information
+    # — the defect Round 11 named for `regress` and Round 13 found
+    # again inside the instrument built to catch it. It costs one
+    # BIGGER compile per case, not an extra one: measured 3m17s
+    # against 1m36s on 1,805 cases, against a 27-minute cycle.
+    tally = branches.measure_corpus(roots, operands=True)
     uncovered = len(tally.uncovered())
+    op_uncovered = len(tally.uncovered_operands())
+    op_probed = len(tally.operand_hits)
+    refused = sum(tally.unprobeable.values())
     measured = tally.measured
     total = len(tally.cases)
     broken = [
@@ -1044,16 +1058,30 @@ def _step_branch_coverage(
     ]
     detail = (
       f"{uncovered} branch outcome(s) never taken; "
+      f"{op_uncovered} operand outcome(s) never taken of "
+      f"{2 * op_probed} ({op_probed} operands probed, "
+      f"{refused} condition instance(s) refused); "
       f"{measured}/{total} cases measured; "
       f"parity {tally.parity_checked}/{measured}"
     )
     if previous is not None:
-      delta = uncovered - previous
+      delta = uncovered - previous.get("uncovered", uncovered)
       detail += (
         f"; delta {delta:+d} vs previous cycle"
         if delta else "; delta 0 — no branch moved this cycle"
       )
-    data = {"uncovered": uncovered, "measured": measured, "cases": total}
+      op_prev = previous.get("operand_uncovered")
+      if op_prev is not None:
+        op_delta = op_uncovered - op_prev
+        detail += (
+          f"; operand delta {op_delta:+d}"
+          if op_delta else "; operand delta 0"
+        )
+    data = {
+      "uncovered": uncovered, "measured": measured, "cases": total,
+      "operand_uncovered": op_uncovered, "operand_probed": op_probed,
+      "operand_refused": refused,
+    }
     if broken:
       # Parity is the control arm. If it breaks, the coverage number
       # describes a program the compiler did not emit, and reporting
@@ -1077,22 +1105,36 @@ def _step_branch_coverage(
   return _timed("coverage", go)
 
 
-def _read_coverage(cfg: SoakConfig) -> int | None:
-  """The previous cycle's uncovered-outcome count, if any."""
+def _read_coverage(cfg: SoakConfig) -> dict | None:
+  """The previous cycle's coverage counts, if any.
+
+  A dict rather than the bare int it used to be: there are two numbers
+  now and only one of them can still move. A file written by an older
+  cycle has no `operand_uncovered` key and reports no operand delta,
+  which is right — the alternative is a delta against a number that
+  was never measured.
+  """
   path = _coverage_file(cfg)
   if not path.exists():
     return None
   try:
-    return int(json.loads(path.read_text())["uncovered"])
-  except (ValueError, KeyError, OSError):
+    raw = json.loads(path.read_text())
+    out = {"uncovered": int(raw["uncovered"])}
+    if "operand_uncovered" in raw:
+      out["operand_uncovered"] = int(raw["operand_uncovered"])
+    return out
+  except (ValueError, KeyError, OSError, TypeError):
     return None
 
 
-def _write_coverage(cfg: SoakConfig, uncovered: int) -> None:
-  """Persist this cycle's uncovered-outcome count."""
+def _write_coverage(cfg: SoakConfig, data: dict) -> None:
+  """Persist this cycle's coverage counts."""
   path = _coverage_file(cfg)
   path.parent.mkdir(parents=True, exist_ok=True)
-  path.write_text(json.dumps({"uncovered": uncovered}))
+  path.write_text(json.dumps({
+    "uncovered": int(data["uncovered"]),
+    "operand_uncovered": int(data.get("operand_uncovered", -1)),
+  }))
 
 
 def _steps_fuzz(cfg: SoakConfig) -> list[StepResult]:
