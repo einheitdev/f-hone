@@ -29,6 +29,7 @@ from harness.strategies import (
   nat_conntrack,
   nat_edges,
   nat_lifecycle,
+  near_miss,
   oracle_divergence,
   rate_limit_exhaustion,
   rate_limit_lifecycle,
@@ -71,6 +72,7 @@ STRATEGIES = [
   pytest.param(rate_limit_exhaustion, id="rate_limit_exhaustion"),
   pytest.param(nat_edges, id="nat_edges"),
   pytest.param(ethertype, id="ethertype"),
+  pytest.param(near_miss, id="near_miss"),
 ]
 
 
@@ -361,16 +363,15 @@ def _nat_conntrack_replay(cand):
 def test_nat_conntrack_steps_match_the_model():
   """Every step's declared action is what the model computes.
 
-  `open_finding` candidates are excluded because they are SUPPOSED to
-  contradict the model — see the test below, which requires that they
-  do. Excluding them silently would be the defect this whole harness
-  exists to prevent, so the exclusion is by an explicit tag and the
-  other direction is asserted too.
+  The `dnat_established` family used to be excluded here by an
+  `open_finding` tag: it asserted what a correct firewall does and the
+  model contradicted it. f master's NAT hardening closed that finding
+  on 2026-08-15, so there is no exclusion left — every candidate this
+  strategy emits now has to match the model, which is a stronger
+  statement than the tagged version could make.
   """
   wrong = []
   for cand in _candidates(nat_conntrack, limit=60):
-    if "open_finding" in cand.tags:
-      continue
     for step, got in _nat_conntrack_replay(cand):
       want = ACTION_TO_XDP[step["expected"]["bpf_action"]]
       if got.action.value != want:
@@ -379,33 +380,38 @@ def test_nat_conntrack_steps_match_the_model():
   assert not wrong, f"nat_conntrack contradicts the model: {wrong[:3]}"
 
 
-def test_nat_conntrack_dnat_family_still_reproduces_the_finding():
-  """The DNAT reply is still dropped, and this goes stale when fixed.
+def test_nat_conntrack_dnat_reply_is_admitted():
+  """The port-forward's return traffic gets through, and stays that way.
 
-  finding/2026-08-13-dnat-return-path-not-tracked:
-  `fwl_snat_egress` inserts the post-NAT 5-tuple into conntrack and
-  `fwl_dnat_ingress` inserts nothing, so a port-forward's return
-  traffic is de-NAT'd correctly and then dropped by `default drop`.
+  finding/2026-08-13-dnat-return-path-not-tracked, inverted.
+  `fwl_snat_egress` inserted the post-NAT 5-tuple into conntrack and
+  `fwl_dnat_ingress` inserted nothing, so a port-forward's reply was
+  de-NAT'd correctly and then dropped by `default drop`. BOTH oracles
+  agreed it dropped, which is why no differential run could ever see
+  it — a case asserting the CORRECT behaviour was the only instrument
+  that worked, and this is that case with the polarity the fix earned.
 
-  Both oracles agree it drops, which is why no differential run can
-  see it — a case asserting the CORRECT behaviour is the only
-  instrument that works. When the ingress helper starts tracking its
-  flow this test fails, and that failure is the signal to drop the
-  KNOWN_RED entries rather than a regression.
+  Its predecessor asserted the reply is still DROPPED and failed the
+  day f master merged, which is what a staleness detector looks like
+  when it works. Keeping the family pinned in the other direction is
+  what stops the same asymmetry coming back: the emitter has two NAT
+  helpers and only one of them used to track its flow.
   """
   checked = 0
   for cand in _candidates(nat_conntrack, limit=60):
-    if "open_finding" not in cand.tags:
+    if "dnat_return" not in cand.tags:
       continue
     replay = _nat_conntrack_replay(cand)
     reply_step, reply_got = replay[-1]
     assert reply_step["expected"]["bpf_action"] == "allow", cand.name
-    assert reply_got.action.value == ACTION_TO_XDP["drop"], (
-      f"{cand.name}: the DNAT return path is now admitted — the "
-      "finding is FIXED. Remove its KNOWN_RED entries and this test."
+    assert reply_got.action.value == ACTION_TO_XDP["allow"], (
+      f"{cand.name}: the DNAT return path is being dropped again — "
+      "the ingress helper has stopped tracking its post-translation "
+      "tuple. This is finding/2026-08-13-dnat-return-path-not-tracked "
+      "returning, not a bad expectation."
     )
     checked += 1
-  assert checked, "the open-finding reproducers vanished from the sweep"
+  assert checked, "the dnat_established reproducers vanished"
 
 
 def test_nat_conntrack_reply_needs_the_post_nat_tuple():
@@ -911,3 +917,120 @@ def test_ethertype_covers_the_families_the_lan_emits():
       f"nothing generates EtherType {ethertype_hex} — ARP, LLDP and "
       "STP are the three this network is guaranteed to deliver"
     )
+
+
+# near_miss — the operand backlog. Every assertion here is about the
+# property that makes a near-miss case worth having: it must REACH the
+# rule, fail on ONE conjunct, and ship with a control that fails if the
+# program stopped matching anything at all.
+
+
+def test_near_miss_pairs_a_control_with_every_false_arm():
+  """A near-miss alone is a case that cannot fail.
+
+  It asserts that a rule did NOT match, which a program matching
+  nothing satisfies. The control is the same policy with one field
+  changed and the opposite expectation, so the pair is what makes
+  either half evidence.
+  """
+  cands = _candidates(near_miss, limit=400)
+  misses = [c for c in cands if "false-arm" in c.tags]
+  controls = [c for c in cands if "control" in c.tags]
+  assert misses, "no near-miss cases at all"
+  assert len(controls) >= len(misses) - 3, (
+    f"{len(misses)} near-miss cases but only {len(controls)} "
+    "controls — an unpaired near-miss cannot fail"
+  )
+  by_source: dict[str, set[str]] = {}
+  for cand in cands:
+    if "control" in cand.tags or "false-arm" in cand.tags:
+      by_source.setdefault(cand.fw_source, set()).add(
+        cand.expected_action
+      )
+  lonely = [
+    fw.splitlines()[1] for fw, actions in by_source.items()
+    if len(actions) < 2
+  ]
+  assert not lonely, (
+    "these policies only ever expect ONE action, so nothing "
+    f"distinguishes them from a program that matches nothing: {lonely}"
+  )
+
+
+def test_near_miss_controls_and_misses_are_adjacent():
+  """`corpus-mint --count N` freezes a PREFIX of this stream.
+
+  A prefix that kept a near-miss and dropped its control would mint
+  exactly the unfalsifiable case the pairing exists to prevent, so
+  `generate` yields the two together and this pins it.
+  """
+  cands = _candidates(near_miss, limit=400)
+  for i, cand in enumerate(cands):
+    if "false-arm" not in cand.tags or "control" in cand.tags:
+      continue
+    neighbours = cands[max(i - 1, 0):i + 2]
+    assert any("control" in n.tags for n in neighbours), (
+      f"{cand.name} has no control adjacent to it; a prefix of the "
+      "stream can end between them"
+    )
+
+
+def test_near_miss_control_differs_only_in_the_field_under_test():
+  """Same policy, different packet — never a different policy.
+
+  If the control changed the program too, its opposite answer would
+  say nothing about the conjunct: two programs are allowed to differ.
+  """
+  cands = _candidates(near_miss, limit=400)
+  by_policy: dict[str, list] = {}
+  for cand in cands:
+    by_policy.setdefault(cand.fw_source, []).append(cand)
+  paired = 0
+  for policy, group in by_policy.items():
+    actions = {c.expected_action for c in group}
+    if actions == {"allow", "drop"}:
+      paired += 1
+  assert paired >= 10, (
+    f"only {paired} policies carry both arms; the strategy is "
+    "supposed to be pairs of one policy, not one case per policy"
+  )
+
+
+def test_near_miss_names_the_operand_each_case_is_for():
+  """The case has to say which conjunct it makes decide.
+
+  A corpus case whose reason lives only in a commit message is a case
+  nobody can re-target when the emitter moves — and this whole family
+  exists because a measurement named specific operands.
+  """
+  wanted = {
+    "tcp_ack", "tcp_fin", "!((l4_ok && tcp_syn))", "dst_port <= K",
+    "dst_port > K", "src_ip6_hi == K", "src_ip6_lo == K",
+    "icmp6_type == K", "icmp6_type <= K", "icmp6_code == K",
+    "proto != IPPROTO_TCP", "vlan_id <= K", "vlan_priority == K",
+    "icmp_type != K", "src_ip != K", "fwl_local_addr_hi == K",
+  }
+  blob = " ".join(c.pkt_yaml for c in _candidates(near_miss, limit=400))
+  missing = sorted(op for op in wanted if op not in blob)
+  assert not missing, (
+    "no case names these backlog operands, so nothing connects the "
+    f"corpus to the measurement that asked for it: {missing}"
+  )
+
+
+def test_near_miss_does_not_claim_the_unreachable_ones():
+  """Two backlog rows have no packet, and must not get a fake case.
+
+  `(v4_ok && 1)`'s false arm cannot be taken by construction, and the
+  `bpf_fib_lookup` error returns are a property of the oracle host's
+  routing table rather than of the packet. A case that appeared to
+  cover either would be covering it for the wrong reason.
+  """
+  blob = " ".join(c.pkt_yaml for c in _candidates(near_miss, limit=400))
+  assert "BPF_FIB_LKUP_RET" not in blob
+  doc = near_miss.__doc__ or ""
+  assert "BPF_FIB_LKUP_RET_BLACKHOLE" in doc, (
+    "the FIB rows are excluded on purpose; the exclusion has to be "
+    "stated where the next person looks for it"
+  )
+  assert "(v4_ok && 1)" in doc

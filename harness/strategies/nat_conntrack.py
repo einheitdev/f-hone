@@ -283,14 +283,16 @@ def _dnat_established() -> Iterator[Candidate]:
            {"src_ip": f'"{public}"', "dst_ip": f'"{remote}"',
             "src_port": 80}),
         ],
-        # `open_finding`: these assert what a correct firewall does and
-        # currently FAIL, on both oracles, because `fwl_dnat_ingress`
-        # tracks nothing. They are the reproducer for
-        # finding/2026-08-13-dnat-return-path-not-tracked and live in
-        # the knowledge-base corpus under KNOWN_RED, not in f's. The
-        # tag is what keeps them out of the green families' checks
-        # without anyone having to remember the exception.
-        ["nat", "conntrack", "composition", "dnat", "open_finding"],
+        # These were tagged `open_finding` and declared KNOWN_RED
+        # until 2026-08-15: they assert what a correct firewall does
+        # and FAILED on both oracles, because `fwl_dnat_ingress`
+        # tracked nothing. f master's NAT hardening added the
+        # post-translation conntrack insert the finding asked for and
+        # all five now pass with the BPF oracle running as root, so
+        # the tag and the declarations are gone and these are an
+        # ordinary regression test for the fix —
+        # `test_nat_conntrack_dnat_reply_is_admitted` pins it.
+        ["nat", "conntrack", "composition", "dnat", "dnat_return"],
       )
 
 

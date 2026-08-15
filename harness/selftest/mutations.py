@@ -88,8 +88,8 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="L4 checksum delta applied only when the address did "
                 "NOT change — SNAT leaves a stale checksum",
     target="emitter.py",
-    find="if (old_saddr == new_saddr) return;",
-    replace="if (old_saddr != new_saddr) return;",
+    find="if (old_saddr == new_saddr) return 0;",
+    replace="if (old_saddr != new_saddr) return 0;",
     oracle="bpf",
     requires="output_packet",
   ),
@@ -134,7 +134,11 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="`redirect to <zone>` emits XDP_PASS instead of "
                 "bpf_redirect_map — the packet never leaves the zone",
     target="emitter.py",
-    find='return f"bpf_redirect_map(&fwl_devmap_{zone}, 0, 0)"',
+    # Re-anchored 2026-08-15: master's routing work moved the call into
+    # a per-zone `fwl_redirect_<zone>` helper (it consults the FIB and
+    # falls back to bridging), so the action expression is now the
+    # helper call rather than the raw map redirect.
+    find='return f"fwl_redirect_{zone}(ctx)"',
     replace='return "XDP_PASS"',
     oracle="bpf",
     requires="zone_redirect",
@@ -185,15 +189,15 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="SNAT never installs the reply mapping — return "
                 "traffic is not de-NATed and the connection is one-way",
     target="emitter.py",
-    find="""  struct fwl_nat_value rv = {
-    .new_addr = old_saddr, .new_port = bpf_ntohs(sport),
-    .nat_type = FWL_NAT_DNAT,
-  };
-  bpf_map_update_elem(&fwl_nat, &rk, &rv, BPF_ANY);""",
-    replace="""  struct fwl_nat_value rv = {
-    .new_addr = old_saddr, .new_port = bpf_ntohs(sport),
-    .nat_type = FWL_NAT_DNAT,
-  };""",
+    # Re-anchored 2026-08-15: master's NAT hardening moved the install
+    # behind `fwl_nat_claim`, which allocates a port as well as writing
+    # the mapping. Skipping the call plants ONLY the missing write —
+    # `got` keeps the port the unmutated fast path would have claimed,
+    # so the emitted packet is translated identically and the single
+    # difference is that return traffic has nothing to de-NAT against.
+    find="  if (fwl_nat_claim(&rk, &rv, has_ports, &got) != 0) "
+         "return -1;",
+    replace="  (void)rv; got = rk.dst_port;",
     oracle="bpf",
     requires="nat",
   ),
@@ -254,15 +258,13 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="DNAT never installs its reply mapping — the backend's "
                 "replies leave with the internal address exposed",
     target="emitter.py",
-    find="""  struct fwl_nat_value rv = {
-    .new_addr = old_daddr, .new_port = bpf_ntohs(old_dport),
-    .nat_type = FWL_NAT_SNAT,
-  };
-  bpf_map_update_elem(&fwl_nat, &rk, &rv, BPF_ANY);""",
-    replace="""  struct fwl_nat_value rv = {
-    .new_addr = old_daddr, .new_port = bpf_ntohs(old_dport),
-    .nat_type = FWL_NAT_SNAT,
-  };""",
+    # Re-anchored 2026-08-15, same move as the SNAT side. The ingress
+    # helper never reallocates (may_realloc is 0), so the unmutated
+    # claim's only possible success keeps `rk.dst_port` — dropping the
+    # call leaves the forward translation and the new conntrack insert
+    # untouched and removes exactly the reply mapping.
+    find="  if (fwl_nat_claim(&rk, &rv, 0, &got) != 0) return -1;",
+    replace="  (void)rv; got = rk.dst_port;",
     oracle="bpf",
     requires="nat",
   ),

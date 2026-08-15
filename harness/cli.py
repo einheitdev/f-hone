@@ -43,7 +43,7 @@ from .soak.remote import RemoteHost
 from .soak.report import build_digest, mail_digest
 from .strategies import (
   boundary_probing, conntrack_lifecycle, ethertype, metamorphic,
-  nat_conntrack, nat_edges, nat_lifecycle, oracle_divergence,
+  nat_conntrack, nat_edges, nat_lifecycle, near_miss, oracle_divergence,
   checksum_verify, cross_family_nat, pipeline_equivalence,
   rate_limit_exhaustion, rate_limit_lifecycle, truncation,
   zone_dispatch,
@@ -93,6 +93,14 @@ _STRATEGIES = {
   # never taken across 90 programs — unreachable by the TEST language
   # rather than by the program, because every builder emitted IP.
   "ethertype": ethertype.generate,
+  # The OPERAND-level backlog, which is the same instrument one
+  # resolution finer: 37 of 63 probed operand outcomes had never been
+  # taken and almost every one was a `false` arm. A packet that
+  # REACHES a rule and fails on exactly one conjunct — a range at its
+  # upper bound, a TCP flag clear, a 128-bit address agreeing in one
+  # half. Every near-miss ships with the control that makes it
+  # falsifiable.
+  "near_miss": near_miss.generate,
 }
 
 
