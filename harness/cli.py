@@ -345,10 +345,20 @@ def fuzz(
        "shell alias that sets this (~/.zshrc:92); an alias does not "
        "exist in a systemd unit, so it has to be named.",
 )
+@click.option(
+  "--verify-on", default=None, metavar="[user@]host",
+  help="Where the reproducer gate re-runs the cases this hunt writes. "
+       "The workstation cannot execute BPF_PROG_RUN, and a skipped "
+       "oracle does not fail a case — so without this a reproducer "
+       "that asserts only what the COMPILED program does passes here, "
+       "is reported `unverified`, and reaches the next cycle "
+       "undeclared. Name the oracle host and the gate gets the same "
+       "verdict the corpus is measured against.",
+)
 def hunt(
   kb: Path, target: Path | None, fwl_repo: Path | None,
   max_turns: int, model: str, solr_url: str, focus: str | None,
-  claude_home: str | None,
+  claude_home: str | None, verify_on: str | None,
 ) -> None:
   """Agentic bug hunt — Claude reads source, hypothesizes, tests, iterates.
 
@@ -430,14 +440,19 @@ def hunt(
       "exactly where it started. The memory loop did not close."
     )
   try:
-    fwl_bin = resolve_fwl_bin(None)
-  except FwlNotFound as exc:
+    if verify_on:
+      verifier = remote_soak.remote_verifier(
+        RemoteHost.parse(verify_on, key=remote_soak.default_key())
+      )
+    else:
+      verifier = local_verifier(resolve_fwl_bin(None))
+    _report_gate(gate.close(verifier))
+  except (FwlNotFound, remote_soak.RemoteUnavailable) as exc:
     _console.print(
-      f"  [red bold]REPRODUCER GATE DID NOT RUN[/red bold] — {exc}. "
-      "Anything this hunt wrote is unverified and undeclared."
+      f"  [red bold]REPRODUCER GATE DID NOT RUN[/red bold] — {exc} "
+      "Anything this hunt wrote is unverified and undeclared, and the "
+      "next run against this corpus inherits it."
     )
-  else:
-    _report_gate(gate.close(local_verifier(fwl_bin)))
 
 
 def _report_gate(recon) -> None:
