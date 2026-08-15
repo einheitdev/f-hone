@@ -140,8 +140,9 @@ def _pair(
   of the stream never keeps a near-miss whose control it dropped.
 
   `rule` is the single-rule form and is the usual case; `fw` overrides
-  it with a whole program for the two constructs that only a Tier 2
-  body emits.
+  it with a whole program for the constructs that only a Tier 2 body
+  emits, where the guard is a separate statement and the inner
+  condition therefore stands alone.
   """
   fw = fw if fw is not None else _policy(rule)
   base = tags + ["near-miss", "operand-coverage"]
