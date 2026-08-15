@@ -440,10 +440,36 @@ produce the same XDP action for any well-formed packet; they did not.
 def _promote_to_corpus(
   pkt_path: Path, kb_root: Path, finding_id: str
 ) -> Path:
-  """Copy a divergent .pkt into <kb>/corpus/ under the finding's id."""
+  """Copy a divergent .pkt into <kb>/corpus/ and DECLARE it red.
+
+  A case is promoted here because the two oracles disagreed about it,
+  which means it fails against at least one of them — so this function
+  adds a red case to the baseline corpus every time it runs. Left
+  undeclared, the next cycle's `selftest` refuses to measure detection
+  against that baseline at all (correctly: every planted-defect mutant
+  inherits the failure), and one automatic promotion costs the whole
+  detection number.
+
+  The declaration is written HERE rather than checked later because
+  this is the one writer that already knows the answer: the finding
+  exists, its id is in hand, and the reason the case is red is the
+  reason it was promoted. That is the shape the reproducer gate has to
+  infer for a hunt and does not have to infer here.
+
+  It does not make the failure quiet. `regress` still reports the case
+  as `red by declaration` every cycle, the finding is open, and the
+  moment the divergence is fixed the case starts passing and the
+  declaration is reported STALE.
+  """
+  from ..reproducers import declare
   today = date.today()
   dest_dir = kb_root / "corpus" / "from_fuzz" / today.isoformat()
   dest_dir.mkdir(parents=True, exist_ok=True)
   dest = dest_dir / f"{today.isoformat()}-{finding_id}.pkt"
   shutil.copy(pkt_path, dest)
+  declare(
+    kb_root, dest.name, f"finding/{finding_id}",
+    "Promoted by the fuzz runner because the interpreter and the BPF "
+    "oracle disagreed about it. Stale the moment they agree.",
+  )
   return dest

@@ -343,3 +343,84 @@ def test_a_declared_case_that_passes_is_still_caught(kb: Path):
   recon = gate.close(_verifier({"a.pkt": _green()}))
   assert [o.status for o in recon.problems] == [rp.GREEN_DECLARED]
   assert rp.load_declarations(kb) == {}
+
+
+# --- the other automatic writer: fuzz promotion -----------------------
+
+def test_a_promoted_divergence_declares_itself(kb: Path, tmp_path: Path):
+  """The fuzz runner promotes a case BECAUSE the oracles disagreed.
+
+  So it adds a red case to the baseline every time it runs, and the
+  next selftest would refuse that baseline. This writer is the one
+  that never has to guess: the finding exists, its id is in hand, and
+  the reason the case is red is the reason it was promoted.
+  """
+  from harness.strategies.runner import _promote_to_corpus
+
+  src = tmp_path / "cand.pkt"
+  src.write_text("name: diverged\n", encoding="utf-8")
+  dest = _promote_to_corpus(
+    pkt_path=src, kb_root=kb, finding_id="2026-08-15-thing"
+  )
+  assert dest.exists()
+  assert rp.load_declarations(kb) == {
+    dest.name: "finding/2026-08-15-thing"
+  }
+
+
+def test_a_carried_back_case_brings_its_declaration(kb: Path):
+  """A remote step's declaration lives in a file that already exists
+  here, and `apply_kb_files` refuses to overwrite an existing file —
+  rightly. Without carrying the entries separately the .pkt would
+  cross the wire and its declaration would not, which is the
+  undeclared red case the declaration existed to prevent."""
+  from harness.soak.remote import apply_kb_files
+
+  delta = {
+    "files": [
+      {"path": "corpus/from_fuzz/2026-08-15/x.pkt", "text": "name: x\n"}
+    ],
+    "declarations": {"x.pkt": "finding/y"},
+  }
+  written, problems = apply_kb_files(kb, delta)
+  assert written == 1
+  assert problems == []
+  assert rp.load_declarations(kb) == {"x.pkt": "finding/y"}
+
+
+def test_a_declaration_for_a_case_that_did_not_arrive_is_not_carried(
+  kb: Path
+):
+  """The host's KNOWN_RED is the file of record, not a mirror of the
+  VM's. An entry for a case that is not here reads as a stale
+  declaration to every later run."""
+  from harness.soak.remote import apply_kb_files
+
+  written, problems = apply_kb_files(kb, {
+    "files": [],
+    "declarations": {"somebody_elses.pkt": "finding/y"},
+  })
+  assert written == 0
+  assert problems == []
+  assert rp.load_declarations(kb) == {}
+
+
+def test_carrying_a_declaration_does_not_duplicate_an_existing_one(
+  kb: Path
+):
+  """The host's entry wins. A remote step's copy of KNOWN_RED is a
+  deployment of this file, not a second source of truth, so a case
+  already declared here keeps the reason someone wrote for it."""
+  from harness.soak.remote import apply_kb_files
+
+  _write_case(kb, "x.pkt")
+  rp.declare(kb, "x.pkt", "finding/original", "the reason as written")
+  apply_kb_files(kb, {
+    "files": [
+      {"path": "corpus/from_fuzz/2026-08-15/x.pkt", "text": "name: x\n"}
+    ],
+    "declarations": {"x.pkt": "finding/other"},
+  })
+  assert rp.load_declarations(kb) == {"x.pkt": "finding/original"}
+  body = rp.known_red_path(kb).read_text(encoding="utf-8")
+  assert body.count("x.pkt  #") == 1

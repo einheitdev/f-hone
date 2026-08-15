@@ -390,7 +390,29 @@ def collect_new_kb_files(kb: Path, before: set[str]) -> dict:
       )
       break
     files.append({"path": rel, "text": text})
-  return {"files": files, "skipped": skipped, "overflow": overflow}
+  return {
+    "files": files, "skipped": skipped, "overflow": overflow,
+    "declarations": _declarations(kb),
+  }
+
+
+def _declarations(kb: Path) -> dict:
+  """The corpus's KNOWN_RED entries, as case -> finding.
+
+  Carried alongside the new files because a remote step that promotes
+  a divergent case into the corpus DECLARES it in the same breath, and
+  the declaration lives in a file that already exists on the host.
+  `apply_kb_files` refuses to overwrite an existing file — rightly,
+  since a collision means the two knowledge bases diverged — so
+  without this the .pkt would cross the wire and its declaration would
+  not, and the host's corpus would gain exactly the undeclared red
+  case the declaration was written to prevent.
+  """
+  from ..reproducers import load_declarations
+  try:
+    return load_declarations(kb)
+  except OSError:
+    return {}
 
 
 def apply_kb_files(kb: Path, delta: dict) -> tuple[int, list[str]]:
@@ -417,7 +439,46 @@ def apply_kb_files(kb: Path, delta: dict) -> tuple[int, list[str]]:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(str(entry.get("text", "")), encoding="utf-8")
     written += 1
+  problems += _apply_declarations(kb, delta)
   return written, problems
+
+
+def _apply_declarations(kb: Path, delta: dict) -> list[str]:
+  """Carry a remote step's KNOWN_RED entries for the cases it sent.
+
+  Only for cases whose .pkt arrived in this same payload: the host's
+  KNOWN_RED is the file of record and must not become a mirror of the
+  VM's staged copy, and a declaration for a case that is not here
+  reads as a stale entry to every later run.
+
+  A declaration that could NOT be carried is a problem, not a
+  footnote. The .pkt is already on disk by then, so the alternative is
+  a corpus with a red case and no entry — which costs the next
+  selftest its entire detection number.
+  """
+  from ..reproducers import declare, load_declarations
+  declared = delta.get("declarations") or {}
+  if not declared:
+    return []
+  arrived = {
+    Path(str(e.get("path", ""))).name
+    for e in delta.get("files", [])
+    if str(e.get("path", "")).endswith(".pkt")
+  }
+  here = load_declarations(kb)
+  problems: list[str] = []
+  for name, finding in sorted(declared.items()):
+    if name not in arrived or name in here:
+      continue
+    ok, message = declare(
+      kb, name, str(finding or ""),
+      "Declared on the oracle host and carried back with the case.",
+    )
+    if not ok:
+      problems.append(
+        f"could not carry the declaration for {name}: {message}"
+      )
+  return problems
 
 
 def default_key() -> str | None:
