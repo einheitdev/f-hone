@@ -143,3 +143,56 @@ def test_run_corpora_rejects_an_empty_root_list():
   """An empty list would otherwise return a vacuously green verdict."""
   with pytest.raises(ValueError):
     bpf_runner.run_corpora("fwl", [])
+
+
+# --- which `fwl` answers ---------------------------------------------
+
+def test_the_fwl_beside_the_interpreter_wins_over_path(monkeypatch, tmp_path):
+  """PATH is not a statement about which compiler belongs to this tree.
+
+  On the workstation `shutil.which('fwl')` resolves to a build from
+  April, and it does not fail — it ANSWERS. Same corpus, same command,
+  unprivileged: 560/568 through the old binary and 567/568 through the
+  venv's, the seven differences being DNAT reproducers fixed weeks ago
+  and failing with a plausible message. A wrong answer that looks like
+  a measurement is worse than a crash.
+  """
+  from harness.oracles import fwl_subprocess as fs
+
+  venv_bin = tmp_path / "venv" / "bin"
+  venv_bin.mkdir(parents=True)
+  (venv_bin / "python3").write_text("")
+  (venv_bin / "fwl").write_text("")
+  stale = tmp_path / "stale" / "fwl"
+  stale.parent.mkdir()
+  stale.write_text("")
+  monkeypatch.setattr(fs.sys, "executable", str(venv_bin / "python3"))
+  monkeypatch.setattr(fs.shutil, "which", lambda name: str(stale))
+  monkeypatch.delenv("HONE_FWL_BIN", raising=False)
+  assert fs.resolve_fwl_bin() == str(venv_bin / "fwl")
+
+
+def test_path_is_still_the_fallback(monkeypatch, tmp_path):
+  """An `fwl` that is genuinely only on PATH is still found — the
+  sibling rule is a preference, not a new requirement."""
+  from harness.oracles import fwl_subprocess as fs
+
+  lonely = tmp_path / "bin" / "python3"
+  lonely.parent.mkdir(parents=True)
+  lonely.write_text("")
+  on_path = tmp_path / "elsewhere" / "fwl"
+  on_path.parent.mkdir()
+  on_path.write_text("")
+  monkeypatch.setattr(fs.sys, "executable", str(lonely))
+  monkeypatch.setattr(fs.shutil, "which", lambda name: str(on_path))
+  monkeypatch.delenv("HONE_FWL_BIN", raising=False)
+  assert fs.resolve_fwl_bin() == str(on_path)
+
+
+def test_an_explicit_binary_still_outranks_everything(monkeypatch, tmp_path):
+  from harness.oracles import fwl_subprocess as fs
+
+  chosen = tmp_path / "chosen"
+  chosen.write_text("")
+  monkeypatch.setenv("HONE_FWL_BIN", "/nonexistent/fwl")
+  assert fs.resolve_fwl_bin(str(chosen)) == str(chosen)
