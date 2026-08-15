@@ -182,3 +182,32 @@ def test_a_stable_undetected_stays_undetected(tmp_path, monkeypatch):
     _fwl_src(tmp_path), _corpus(tmp_path), mutations=(_MUT,)
   )
   assert report.results[0].status == "undetected"
+
+
+def test_a_known_red_file_is_read_from_every_corpus_root(tmp_path):
+  """The selftest baselines against BOTH roots, so both need a way to
+  declare. Only the knowledge base's corpus ever had the file, and one
+  undeclared case in either root costs the whole detection number."""
+  from harness.selftest.engine import load_known_red
+
+  a, b = tmp_path / "compiler", tmp_path / "kb"
+  a.mkdir()
+  b.mkdir()
+  (a / "KNOWN_RED").write_text("# header\nfrom_a.pkt\n", encoding="utf-8")
+  (b / "KNOWN_RED").write_text(
+    "from_b.pkt  # finding/x\n", encoding="utf-8"
+  )
+  assert load_known_red([a, b]) == {"from_a.pkt", "from_b.pkt"}
+
+
+def test_the_compilers_corpus_has_a_known_red_file():
+  """It exists so a red case there CAN be declared, and it is empty so
+  that nothing has been. A case in the compiler's own regression suite
+  that fails is a regression, not evidence."""
+  from harness.selftest.engine import load_known_red
+
+  root = Path(__file__).resolve().parents[2] / "f/fwl/tests/corpus"
+  if not root.is_dir():
+    return
+  assert (root / "KNOWN_RED").is_file()
+  assert load_known_red([root]) == set()
