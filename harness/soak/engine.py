@@ -859,17 +859,46 @@ def _step_selftest(cfg: SoakConfig) -> StepResult:
       )
     rep = run_selftest(cfg.fwl_repo / "fwl", roots, timeout=1800.0)
     if not rep.baseline_green:
+      # NAME them. The 2026-08-15 12:50 cycle printed only "baseline
+      # corpus not green (1805 cases)" for a single undeclared case,
+      # and the whole detection number was gone with no clue which
+      # file did it. The report has held the list the entire time.
+      names = ", ".join(rep.unexpected_red[:4])
+      more = len(rep.unexpected_red) - 4
+      if more > 0:
+        names += f" (+{more} more)"
       return StepResult(
         name="selftest", status="failed",
         detail=(
           f"baseline corpus not green ({rep.baseline_cases} cases) — "
-          "detection cannot be measured against it"
+          "detection cannot be measured against it. UNDECLARED: "
+          f"{names or '(none listed)'}. Every mutant inherits these, "
+          "so a survivor and a catch are indistinguishable. Declare "
+          "each in its corpus root's KNOWN_RED with the finding it "
+          "reproduces, or delete a case whose expectation was wrong."
         ),
       )
     detail = (
       f"detection {len(rep.detected)}/{len(rep.measurable)} over "
       f"{rep.baseline_cases} cases"
     )
+    # A declared case that STARTS PASSING is reported here as well as
+    # by `regress`, and the difference matters: `regress` measures the
+    # knowledge-base corpus alone, while this step baselines against
+    # BOTH roots. A stale entry in `f/fwl/tests/corpus` was visible to
+    # neither. A cured bug whose declaration stays behind excuses the
+    # next real failure of that case, which is the whole reason the
+    # staleness rule exists.
+    if rep.stale_known_red:
+      return StepResult(
+        name="selftest", status="failed",
+        detail=(
+          f"{detail} — STALE DECLARATION: "
+          f"{', '.join(rep.stale_known_red[:4])} now pass. Confirm "
+          "the finding is really fixed (and not that two oracles "
+          "began agreeing wrongly), then drop the entry."
+        ),
+      )
     problems = [r for r in rep.results if not r.as_expected]
     if not problems:
       return StepResult(name="selftest", status="ok", detail=detail)

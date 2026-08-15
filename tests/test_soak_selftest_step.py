@@ -673,3 +673,66 @@ def test_the_gate_verifies_on_the_remote_when_there_is_one(tmp_path):
   assert engine._gate_verifier(_cfg(tmp_path)).__module__.endswith(
     "reproducers"
   )
+
+
+# --- the selftest step has to NAME what broke its baseline -----------
+
+class _Rep:
+  """The parts of a SelftestReport the step reads."""
+  def __init__(self, **kw):
+    self.baseline_green = kw.get("baseline_green", True)
+    self.baseline_cases = kw.get("baseline_cases", 100)
+    self.unexpected_red = tuple(kw.get("unexpected_red", ()))
+    self.stale_known_red = tuple(kw.get("stale_known_red", ()))
+    self.results = list(kw.get("results", []))
+    self.detected = list(kw.get("detected", []))
+    self.measurable = list(kw.get("measurable", []))
+
+
+def _selftest_with(tmp_path, monkeypatch, rep):
+  cfg = _cfg(tmp_path)
+  corpus = cfg.fwl_repo / "fwl" / "tests" / "corpus"
+  corpus.mkdir(parents=True)
+  monkeypatch.setattr(engine, "run_selftest", lambda *a, **k: rep)
+  return engine._step_selftest(cfg)
+
+
+def test_a_broken_baseline_names_the_cases_that_broke_it(
+  tmp_path, monkeypatch
+):
+  """The 2026-08-15 12:50 cycle printed `baseline corpus not green
+  (1805 cases)` for ONE undeclared case and stopped there. The whole
+  detection number was gone and nothing said which file did it — while
+  the report had held the list the entire time."""
+  step = _selftest_with(tmp_path, monkeypatch, _Rep(
+    baseline_green=False, baseline_cases=1805,
+    unexpected_red=("truncated_v4_ethertype_only.pkt",),
+  ))
+  assert step.status == "failed"
+  assert "truncated_v4_ethertype_only.pkt" in step.detail
+  assert "KNOWN_RED" in step.detail
+
+
+def test_a_broken_baseline_says_how_many_it_did_not_list(
+  tmp_path, monkeypatch
+):
+  """Truncating to four is fine; truncating silently is not."""
+  step = _selftest_with(tmp_path, monkeypatch, _Rep(
+    baseline_green=False,
+    unexpected_red=tuple(f"c{i}.pkt" for i in range(9)),
+  ))
+  assert "(+5 more)" in step.detail
+
+
+def test_a_stale_declaration_fails_the_selftest_step(
+  tmp_path, monkeypatch
+):
+  """`regress` measures the knowledge-base corpus alone; this step
+  baselines against BOTH roots, so a stale entry in
+  `f/fwl/tests/corpus` was visible to neither."""
+  step = _selftest_with(tmp_path, monkeypatch, _Rep(
+    stale_known_red=("cured.pkt",), detected=[1], measurable=[1],
+  ))
+  assert step.status == "failed"
+  assert "STALE DECLARATION" in step.detail
+  assert "cured.pkt" in step.detail
