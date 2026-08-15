@@ -371,8 +371,8 @@ def resolve(
     for out, finding in additions:
       body += _declaration_block(out, finding, stamp)
       actions.append(
-        f"declared {out.name} ({finding}) — the hunt wrote a red case "
-        "and did not"
+        f"declared {out.name} against {finding} — it fails and nothing "
+        "declared it, so the next baseline would have been unusable"
       )
     path.write_text(body, encoding="utf-8")
   if withdrawals:
