@@ -736,3 +736,39 @@ def test_a_stale_declaration_fails_the_selftest_step(
   assert step.status == "failed"
   assert "STALE DECLARATION" in step.detail
   assert "cured.pkt" in step.detail
+
+
+def test_regress_counts_the_gates_unattributed_declarations(
+  tmp_path, monkeypatch
+):
+  """An UNATTRIBUTED entry is the gate's IOU and has to stay visible.
+
+  It goes red once, in the cycle that caused it. After that, without a
+  count of its own, it would sit inside `K red by declaration` forever
+  — indistinguishable from a reproducer somebody actually stands
+  behind, which is exactly what it is not.
+  """
+  cfg, verdict = _regress_cfg(
+    tmp_path,
+    "real.pkt  # finding/x\norphan.pkt  # UNATTRIBUTED\n",
+    [_Case("real.pkt", False), _Case("orphan.pkt", False)],
+  )
+  monkeypatch.setattr(engine, "run_corpus", lambda *a, **k: verdict)
+  step = engine._step_regress(cfg)
+  assert step.status == "ok"
+  assert "2 red by declaration" in step.detail
+  assert "1 UNATTRIBUTED: orphan.pkt" in step.detail
+
+
+def test_regress_says_nothing_when_every_declaration_is_attributed(
+  tmp_path, monkeypatch
+):
+  """A line that appears on every cycle regardless is a line nobody
+  reads. This one appears only when there is something to clear."""
+  cfg, verdict = _regress_cfg(
+    tmp_path, "real.pkt  # finding/x\n", [_Case("real.pkt", False)]
+  )
+  monkeypatch.setattr(engine, "run_corpus", lambda *a, **k: verdict)
+  step = engine._step_regress(cfg)
+  assert step.status == "ok"
+  assert "UNATTRIBUTED" not in step.detail

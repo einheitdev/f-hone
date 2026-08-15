@@ -803,6 +803,26 @@ def _step_regress(cfg: SoakConfig) -> StepResult:
       f"{total - len(red)}/{total} passed; "
       f"{len(red & declared)} red by declaration"
     )
+    # UNATTRIBUTED entries are the gate's IOU, and they have to be
+    # visible every cycle or they become the thing they were written to
+    # avoid. The gate writes one when a hunt leaves a red case behind
+    # and nothing in the knowledge base names it: the entry buys the
+    # baseline back and asserts nothing about the case. It goes red
+    # once, in the cycle that caused it — after which, without this
+    # count, it would sit inside `K red by declaration` forever,
+    # indistinguishable from a reproducer somebody actually stands
+    # behind. A number that can grow is the whole point.
+    from ..reproducers import UNATTRIBUTED, load_declarations
+    orphans = sorted(
+      name for name, finding in load_declarations(cfg.kb).items()
+      if finding == UNATTRIBUTED and name in red
+    )
+    if orphans:
+      detail += (
+        f" ({len(orphans)} UNATTRIBUTED: {', '.join(orphans[:3])} — "
+        "declared by the gate, explained by nobody. File the finding "
+        "each reproduces or delete the case.)"
+      )
     if stale:
       return StepResult(
         name="regress", status="failed",
