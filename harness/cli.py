@@ -1913,11 +1913,12 @@ def _render_bundle_results(results) -> None:
       # a bundle whose rate-limit or geoip maps carry the same
       # collision. This is the audit the finding asked for.
       _console.print(
-        "          [yellow]zone-private map(s) pinned under a "
-        "bundle-global name[/yellow]: "
+        "          [yellow]map(s) pinned that should not be[/yellow]: "
         + ", ".join(res.global_private_pins)
-        + " — same defect class as the counters case, whether or "
-        "not a scenario drives traffic through them"
+        + " — a zone-private map under a bundle-global name (the "
+        "counters defect class), or a map that must never be pinned "
+        "at all (a devmap, which libbpf cannot reuse from a pin), "
+        "whether or not a scenario drives traffic through them"
       )
     if res.detail:
       # markup off: details quote libbpf and carry map ids, and a

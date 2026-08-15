@@ -766,19 +766,39 @@ _SHARED_MAP_NAMES = (
   # box does.
   "fwl_nat_stats", "fwl_route_stats",
 )
+# Maps that must reach bpffs under NO name at all. A devmap used to be
+# exempted here as "named per DESTINATION zone and correctly shared",
+# which was a reasonable reading and is now known to be impossible: the
+# kernel forces BPF_F_RDONLY_PROG inside `dev_map_alloc`, libbpf's
+# pin-reuse check compares that against the object's declared
+# `map_flags` of 0, and the SECOND zone object to declare a pinned
+# `fwl_devmap_<dest>` fails to load — which is every gateway with two
+# inside zones behind one uplink. So the emitter stopped pinning them,
+# and a devmap pin appearing under the shared root now means one of two
+# things worth naming: a stale pin left by a bundle compiled before
+# that change, or an emitter that has started pinning them again.
+_NEVER_PINNED_PREFIXES = ("fwl_devmap_",)
 
 
 def audit_pins(pins: list[str], zones: list[str]) -> list[str]:
-  """Pins that look zone-private but carry no zone suffix.
+  """Pins that should not be there under a bundle-global name.
+
+  Two families: a zone-private map carrying no zone suffix (the
+  original defect class — fwl_counters, and then the rate-limit and
+  geoip maps the finding asked to be given the same question), and a
+  map that must never be pinned at all whatever its name.
 
   Structural, and deliberately kept out of the verdict — the verdict
   stays behavioural. This exists so a scenario set that only drives
-  counters cannot report all-clear on a bundle whose rate-limit or
-  geoip maps have the same collision.
+  counters cannot report all-clear on a bundle whose other maps carry
+  the same collision.
   """
   bad: list[str] = []
   for name in sorted(pins):
-    if name in _SHARED_MAP_NAMES or name.startswith("fwl_devmap_"):
+    if name.startswith(_NEVER_PINNED_PREFIXES):
+      bad.append(name)
+      continue
+    if name in _SHARED_MAP_NAMES:
       continue
     if not name.startswith(_PRIVATE_MAP_PREFIXES):
       continue

@@ -485,9 +485,24 @@ def test_audit_covers_the_private_families_beyond_counters() -> None:
   assert bundle.audit_pins(pins, ["lan", "wan"]) == sorted(pins)
 
 
-def test_audit_ignores_devmaps() -> None:
-  """Devmaps are named per DESTINATION zone and are correctly shared."""
-  assert bundle.audit_pins(["fwl_devmap_wan"], ["lan", "wan"]) == []
+def test_audit_flags_a_pinned_devmap() -> None:
+  """A devmap must not reach bpffs under ANY name.
+
+  This check used to exempt them, on the reading that a devmap is named
+  per DESTINATION zone and is therefore correctly shared. The contents
+  are indeed bundle-wide; the map still cannot be shared through a pin.
+  The kernel forces BPF_F_RDONLY_PROG in `dev_map_alloc` and libbpf's
+  pin-reuse check compares that against the object's declared
+  `map_flags` of 0, so the second zone object to declare a pinned
+  `fwl_devmap_wan` fails to load with "parameter mismatch" — a gateway
+  with two inside zones behind one uplink could not be loaded at all.
+  The emitter stopped pinning them, so a devmap pin now means a stale
+  pin from an older bundle or an emitter regression, and either is
+  worth naming.
+  """
+  assert bundle.audit_pins(["fwl_devmap_wan"], ["lan", "wan"]) == [
+    "fwl_devmap_wan"
+  ]
 
 
 # --- the packet builder ----------------------------------------------
