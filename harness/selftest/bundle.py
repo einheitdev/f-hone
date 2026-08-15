@@ -753,13 +753,27 @@ def _pin_root() -> Path:
 # plainly that the other pinned maps deserve the same audit as
 # fwl_counters, so the audit runs every time rather than waiting for
 # someone to write a scenario per map.
+#
+# `fwl_nat_cfg` is here for a different reason and is worth stating,
+# because it was in the SHARED list below on grounds that read as
+# obvious: its shape is genuinely bundle-wide (one slot, one __u32,
+# sized from a constant), so every zone declares it identically and
+# nothing complains. What the shape does not say is that the CONTENTS
+# are per zone — slot 0 holds the address of the zone THIS one
+# redirects to, and `deploy/firstboot` gives every non-uplink zone its
+# own `masquerade` + `redirect to <uplink>`. Under the bundle-global
+# name it was one kernel map written once per masquerading zone, so the
+# last zone loaded decided what every masquerading program translated
+# to. A bare `fwl_nat_cfg` pin therefore means either a bundle compiled
+# before the split, or an emitter that has stopped qualifying the name.
 _PRIVATE_MAP_PREFIXES = (
   "fwl_counters", "fwl_rl_map_", "fwl_geoip_", "fwl_log_sample",
+  "fwl_nat_cfg",
 )
 # Genuinely cross-zone state (v0.4 6.2). A bundle-global pin here is
 # correct and is what makes conntrack work across zones at all.
 _SHARED_MAP_NAMES = (
-  "conntrack", "fwl_nat", "fwl_nat_cfg", "fwl_log_events",
+  "conntrack", "fwl_nat", "fwl_log_events",
   # Bundle-wide tallies. Both count events of ONE bundle-wide thing —
   # the NAT table, and the box's own routing table — so a per-zone copy
   # would report whichever zone happened to act rather than what the

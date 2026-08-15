@@ -472,8 +472,32 @@ def test_audit_accepts_a_zone_suffixed_private_map() -> None:
 
 def test_audit_never_flags_genuinely_shared_state() -> None:
   """conntrack is SUPPOSED to be one map across the bundle."""
-  pins = ["conntrack", "fwl_nat", "fwl_nat_cfg", "fwl_log_events"]
+  pins = ["conntrack", "fwl_nat", "fwl_log_events"]
   assert bundle.audit_pins(pins, ["lan", "wan"]) == []
+
+
+def test_audit_flags_a_bundle_wide_masquerade_address() -> None:
+  """`fwl_nat_cfg` was in the shared list, and the shape agreed.
+
+  Its declaration IS bundle-wide — one slot, one __u32, sized from a
+  constant — so every zone declares it identically and no shape check
+  has anything to object to. The CONTENTS are per zone: slot 0 holds
+  the address of the zone THIS one redirects to, and `firstboot` gives
+  every non-uplink zone its own `masquerade` + `redirect to <uplink>`.
+  Under the bundle-global name it was one kernel map written once per
+  masquerading zone, so the last zone loaded decided what every
+  masquerading program in the bundle translated to — two inside zones
+  behind two uplinks silently got one address.
+
+  So a bare pin is flagged and a zone-qualified one is not, which is
+  the same rule the counters have and for a reason the counters' rule
+  did not cover.
+  """
+  assert bundle.audit_pins(["fwl_nat_cfg"], ["lan", "wan"]) == [
+    "fwl_nat_cfg"
+  ]
+  assert bundle.audit_pins(
+    ["fwl_nat_cfg_lan", "fwl_nat_cfg_wan"], ["lan", "wan"]) == []
 
 
 def test_audit_covers_the_private_families_beyond_counters() -> None:
