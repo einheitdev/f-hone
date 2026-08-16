@@ -779,6 +779,13 @@ _SHARED_MAP_NAMES = (
   # would report whichever zone happened to act rather than what the
   # box does.
   "fwl_nat_stats", "fwl_route_stats",
+  # The next hops the datapath could not address a forward to, which
+  # `fd` drains and asks the kernel to resolve. Bundle-wide by the same
+  # argument as the tally beside it and by one more of its own: the
+  # neighbour table is the HOST's, two zones behind one uplink want the
+  # same gateway, and the daemon reads ONE queue. A per-zone copy would
+  # make what fd sees depend on which object it opened.
+  "fwl_neigh_wanted",
 )
 # Maps that must reach bpffs under NO name at all. A devmap used to be
 # exempted here as "named per DESTINATION zone and correctly shared",
