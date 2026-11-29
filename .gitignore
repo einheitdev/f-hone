@@ -12,3 +12,7 @@ __pycache__/
 htmlcov/
 build/
 dist/
+
+# Soak driver state. Lives outside the tree in production
+# (--state-dir); this catches a run started from the repo root.
+.state/

@@ -8,7 +8,16 @@ version = "0.1.0"
 description = "Adversarial AI security harness for FWL programs"
 requires-python = ">=3.11"
 dependencies = [
-  "claude-code-sdk>=0.0.25",
+  # The maintained successor to claude-code-sdk, which is frozen at 0.0.25
+  # and whose in-process MCP server no longer connects to a current Claude
+  # Code CLI. See harness/agents/pod.py for the full diagnosis.
+  "claude-agent-sdk>=0.2",
+  # Pinned here, not left to the SDK. The SDK used to constrain mcp<2
+  # itself; claude-agent-sdk 0.2.189 no longer does and resolves to mcp
+  # 2.x, whose Server has no `request_handlers`, so the kb tools broke
+  # before a single turn ran -- the Round 5 failure, back. Lift this
+  # only with tests/test_kb_theory_persistence.py green on mcp 2.
+  "mcp>=1.0,<2",
   "pyyaml>=6.0",
   "click>=8.0",
   "rich>=13.0",

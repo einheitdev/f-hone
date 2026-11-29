@@ -43,8 +43,13 @@ _BUILDER_RE = re.compile(
   r"^\s*builder:\s*(?P<proto>tcp|udp|icmp)\((?P<args>.*)\)\s*$",
   re.MULTILINE,
 )
+# The optional `scope=` field (FWL v0.4 § 6.7) is captured whole and
+# replayed verbatim: a threshold mutant of a `scope=global` rule has to
+# stay a `scope=global` rule, or the mutation changes two things at
+# once and no longer isolates the firing predicate.
 _RATE_LIMIT_RE = re.compile(
-  r"rate_limit\(\s*(?P<n>\d+)\s*,\s*per\s*=\s*(?P<field>\w+)\s*\)"
+  r"rate_limit\(\s*(?P<n>\d+)\s*,\s*per\s*=\s*(?P<field>\w+)"
+  r"(?P<scope>\s*,\s*scope\s*=\s*\w+)?\s*\)"
 )
 
 
@@ -230,7 +235,9 @@ def _gen_threshold_mutants(
         continue
       new_fw = (
         fw[:m.start()]
-        + f"rate_limit({new_n}, per={m.group('field')})"
+        + f"rate_limit({new_n}, per={m.group('field')}"
+        + (m.group("scope") or "")
+        + ")"
         + fw[m.end():]
       )
       yield Mutant(

@@ -29,7 +29,12 @@ _CIDR_BOUNDARIES = (0, 1, 7, 8, 15, 16, 23, 24, 31, 32)
 
 # rate_limit threshold boundary tests. Above u32_max should fail to
 # compile per the Finding 1 fix; below 1 should also fail.
-_RL_BOUNDARIES = (1, 2, 1023, 1024, 65535, 65536, (1 << 32) - 1)
+# Includes values on BOTH sides of the accepted range: 0 and the
+# first value above u32_max must be rejected by the analyzer, which
+# is the regression this strategy exists to guard. The previous set
+# stopped AT u32_max and so never tested either edge.
+_RL_BOUNDARIES = (0, 1, 2, 1023, 1024, 65535, 65536,
+                  (1 << 32) - 1, (1 << 32))
 
 
 def _pkt(builder: str) -> str:
@@ -102,16 +107,24 @@ def _port_boundary_cases() -> Iterable[Candidate]:
 
 
 def _port_range_boundary_cases() -> Iterable[Candidate]:
-  """Probe range edges: lo, hi, lo-1, hi+1."""
+  """Probe range edges: lo, hi, lo-1, hi+1.
+
+  A degenerate range (lo == hi) yields the same probe twice. Emitting
+  it twice produced two candidates with one name; the runner keys its
+  batch by name, so it wrote one file, tested one case, and reported
+  two. Deduplicate per range instead.
+  """
   for lo, hi in ((1024, 65535), (80, 80), (0, 1023)):
+    emitted: set[int] = set()
     for probe, expect in (
       (lo, "drop"),
       (hi, "drop"),
       (lo - 1 if lo > 0 else None, "allow"),
       (hi + 1 if hi < 65535 else None, "allow"),
     ):
-      if probe is None:
+      if probe is None or probe in emitted:
         continue
+      emitted.add(probe)
       fw = (
         f"@xdp(eth0)\n"
         f"drop if pkt.proto == tcp and pkt.dst_port in {lo}..{hi}\n"
@@ -181,24 +194,48 @@ def _rate_limit_boundary_cases() -> Iterable[Candidate]:
       f"     limited by rate_limit({threshold}, per=src_ip)\n"
       f"default allow\n"
     )
-    # No state -> bucket is 0, so as long as threshold > 0 the rule
-    # fires. (Threshold above u32_max is rejected by the analyzer
-    # post-Finding-1.)
+    # No state -> the bucket is empty, so the limit is NOT exceeded
+    # and a `limited by` rule does NOT fire; evaluation falls
+    # through. The earlier reasoning here was inverted, which gave
+    # all seven rate_limit cases an expectation the interpreter
+    # contradicts — they could only ever land in runner_error, so
+    # the one stateful built-in in the language contributed no
+    # usable cases at all.
+    # 0 and 2**32 are outside the accepted range: the analyzer must
+    # reject them, so there is no runtime action to expect.
+    out_of_range = threshold < 1 or threshold > (1 << 32) - 1
+    # The .pkt body must assert the SAME thing `expected_action`
+    # claims. When the inverted reasoning above was corrected, only
+    # the Candidate field was updated and the body kept asserting
+    # `drop`, so every in-range case still failed — just under a
+    # different label ("strategy bug") that nobody reads as a defect
+    # in the strategy. Both are derived from one decision now.
+    if out_of_range:
+      packet_block = (
+        "test_packet:\n  builder: tcp(src_ip=\"1.2.3.4\")\n"
+        "\nexpected:\n  compiles: false\n"
+      )
+    else:
+      packet_block = _pkt_allow("tcp(src_ip=\"1.2.3.4\")")
     body = (
       f"name: \"rate_limit threshold {threshold}\"\n"
       f"source_fw: |\n  @xdp(eth0)\n"
       f"  drop if pkt.proto == tcp\n"
       f"       limited by rate_limit({threshold}, per=src_ip)\n"
       f"  default allow\n\n"
-      + _pkt("tcp(src_ip=\"1.2.3.4\")")
+      + packet_block
     )
     yield Candidate(
       name=slug(f"rate_limit_threshold_{threshold}"),
       fw_source=fw,
       pkt_yaml=body,
-      expected_action="drop",
+      expected_action=None if out_of_range else "allow",
       rationale=(
-        f"rate_limit threshold = {threshold} (boundary or just past)"
+        f"rate_limit threshold = {threshold}: "
+        + ("must be rejected at compile time"
+           if out_of_range else
+           "first packet leaves the bucket below the limit, so the "
+           "limited rule does not fire and evaluation falls through")
       ),
       tags=["rate-limit-boundary"],
     )

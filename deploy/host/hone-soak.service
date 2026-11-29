@@ -1,0 +1,111 @@
+[Unit]
+Description=hone soak — driver on the workstation, oracles on the VM
+Documentation=https://github.com/einheitdev/f-hone
+
+# A systemd USER unit, installed under ~/.config/systemd/user/ and run
+# as the operator. That is not a hardening preference, it is the whole
+# point of this topology: the hunt step drives the `claude` CLI, which
+# authenticates with the operator's subscription, and that credential
+# lives in this user's home. There is no API key to hand a VM, and
+# copying ~/.claude/.credentials.json to one is not a substitute — it
+# is an OAuth token on a refresh cycle, so it goes stale mid-weekend
+# and the hunts resume failing with a less obvious error.
+#
+# The privileged half of the cycle runs on the VM over ssh, which is
+# exactly how takt already reaches its targets (takt/lib/agent_runner.py
+# runs agents as local subprocesses and shells out to ssh). The Claude
+# process never runs on a VM; the VM only ever executes commands.
+
+[Service]
+Type=oneshot
+
+# Staged tree on THIS machine. Not a copy of the VM's: the knowledge
+# base here is the one of record — the hunt reads its theories and
+# writes new ones into it — and the driver carries any finding a
+# remote step produced back into it.
+Environment=HONE_ROOT=%h/dev/workspaces/hone
+
+# The oracle host. It needs root, a working BPF_PROG_RUN, and the
+# three repos staged under /opt. Reachability is preflighted in
+# seconds, so a box that is down costs a cycle and says so, rather
+# than being discovered twenty minutes into a selftest.
+Environment=HONE_REMOTE=worker@10.101.0.100
+
+# The `claude` CLI installs to ~/.local/bin, and a systemd user
+# manager does not reliably inherit a login shell's PATH. Without this
+# the hunt fails as "the `claude` CLI is not on PATH" — accurate,
+# unhelpful, and once per tick for a whole weekend.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# WHICH subscription the hunt authenticates as.
+#
+# There is no `claude1` binary. The operator keeps one subscription
+# per isolated HOME and selects between them with a shell alias
+# (~/.zshrc:92):
+#
+#     alias claude1='HOME=$HOME/claude-work claude'
+#     alias claude2='HOME=$HOME/claude-private claude'
+#
+# A systemd unit is not an interactive zsh, so the alias does not
+# exist here and %h is the plain account home — a THIRD store, whose
+# token has been expired since June. The selection therefore has to
+# be named explicitly, and this is where it is named.
+#
+# It cannot be guessed and it cannot be checked by looking: all three
+# homes contain a `.credentials.json`. Only `claude -p` under the
+# right one distinguishes them, which is what the preflight now runs.
+Environment=HONE_CLAUDE_HOME=%h/claude-work
+
+Environment=HONE_STATE_DIR=%h/.local/state/hone-soak
+Environment=HONE_TARGET=%h/dev/workspaces/hone/f/fwl/examples/dogfood_v02.fw
+Environment=HONE_MODEL=claude-opus-4-7
+Environment=HONE_BUDGET_USD=10
+Environment=HONE_CADENCE_MINUTES=90
+
+# Unbuffered, so each step reaches the journal as it finishes rather
+# than in one burst at the end of the cycle. The runbook tells the
+# operator to read the preflight line before walking away; that line
+# is known within seconds and must not sit in a pipe buffer.
+Environment=PYTHONUNBUFFERED=1
+
+# Operator overrides and secrets. `-` means optional. This is the file
+# `hunt_capability`'s diagnosis names, so it has to be one the unit
+# actually reads — a fix that does not work is worse than no fix.
+EnvironmentFile=-%h/.config/hone-soak.env
+
+WorkingDirectory=%h
+
+# /bin/sh because systemd expands ${VAR} in arguments but not in the
+# executable path, and every path here is operator-configurable.
+ExecStart=/bin/sh -c 'exec "$HONE_ROOT/f-hone/.venv/bin/hone" soak \
+  --kb "$HONE_ROOT/f-knowlege-base" \
+  --fwl-repo "$HONE_ROOT/f" \
+  --target "$HONE_TARGET" \
+  --state-dir "$HONE_STATE_DIR" \
+  --remote "$HONE_REMOTE" \
+  --model "$HONE_MODEL" \
+  --budget-usd "$HONE_BUDGET_USD" \
+  --cadence-minutes "$HONE_CADENCE_MINUTES" \
+  --claude-home "$HONE_CLAUDE_HOME"'
+
+# Time bound. MEASURED, not guessed. One cycle end to end on deb-02
+# (4 vCPU), uncontended, 2026-08-14:
+#   regress    15s     540/545, 5 red by declaration
+#   selftest   1300s   26 mutations x 1434 cases
+#   bundle     2s      3 scenarios + 2 mutations
+#   coverage   96s     1434 cases, parity 1273/1273
+#   fuzz       ~214s   12 strategies, ~5,100 candidates
+#   hunt       0s      could not start — no credential on the VM
+#   TOTAL      27m
+# With a hunt that actually runs, add 10-20m: 40-50m. ssh adds one
+# round trip per step group and nothing measurable. 3h leaves headroom
+# for a slower host or a bigger corpus and still fails loudly on a
+# genuinely stuck tick.
+TimeoutStartSec=3h
+
+# No [Install] section, deliberately: this unit is `static` and can
+# only be started by its timer. With one, `systemctl --user enable
+# hone-soak.service` would also run a full cycle at every login —
+# which on a workstation means a 40-minute cycle firing every time the
+# operator sits down, out of phase with the cadence the digest
+# compares against. The timer is the only thing to enable.

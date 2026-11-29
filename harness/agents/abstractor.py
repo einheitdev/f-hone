@@ -17,9 +17,9 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from claude_code_sdk import (
+from claude_agent_sdk import (
   AssistantMessage,
-  ClaudeCodeOptions,
+  ClaudeAgentOptions,
   ResultMessage,
   TextBlock,
   query,
@@ -110,7 +110,7 @@ async def abstract_patterns(
   patterns_dir = kb_root / "patterns"
   patterns_before = set(p.name for p in patterns_dir.glob("*.md"))
 
-  options = ClaudeCodeOptions(
+  options = ClaudeAgentOptions(
     system_prompt=_SYSTEM_PROMPT,
     model=model,
     max_turns=max_turns,
