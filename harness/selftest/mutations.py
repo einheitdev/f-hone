@@ -131,8 +131,8 @@ CATALOGUE: tuple[Mutation, ...] = (
   ),
   Mutation(
     id="zone_redirect_to_pass",
-    description="`redirect to <zone>` emits XDP_PASS instead of "
-                "bpf_redirect_map — the packet never leaves the zone",
+    description="`redirect to <zone>` emits XDP_PASS instead of the "
+                "zone's forward — the packet never leaves the zone",
     target="emitter.py",
     # Re-anchored 2026-08-15: master's routing work moved the call into
     # a per-zone `fwl_redirect_<zone>` helper (it consults the FIB and

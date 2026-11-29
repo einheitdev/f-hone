@@ -1055,27 +1055,73 @@ def _pin_root() -> Path:
 # plainly that the other pinned maps deserve the same audit as
 # fwl_counters, so the audit runs every time rather than waiting for
 # someone to write a scenario per map.
+#
+# `fwl_nat_cfg` is here for a different reason and is worth stating,
+# because it was in the SHARED list below on grounds that read as
+# obvious: its shape is genuinely bundle-wide (one slot, one __u32,
+# sized from a constant), so every zone declares it identically and
+# nothing complains. What the shape does not say is that the CONTENTS
+# are per zone — slot 0 holds the address of the zone THIS one
+# redirects to, and `deploy/firstboot` gives every non-uplink zone its
+# own `masquerade` + `redirect to <uplink>`. Under the bundle-global
+# name it was one kernel map written once per masquerading zone, so the
+# last zone loaded decided what every masquerading program translated
+# to. A bare `fwl_nat_cfg` pin therefore means either a bundle compiled
+# before the split, or an emitter that has stopped qualifying the name.
 _PRIVATE_MAP_PREFIXES = (
   "fwl_counters", "fwl_rl_map_", "fwl_geoip_", "fwl_log_sample",
+  "fwl_nat_cfg",
 )
 # Genuinely cross-zone state (v0.4 6.2). A bundle-global pin here is
 # correct and is what makes conntrack work across zones at all.
 _SHARED_MAP_NAMES = (
-  "conntrack", "fwl_nat", "fwl_nat_cfg", "fwl_log_events",
+  "conntrack", "fwl_nat", "fwl_log_events",
+  # Bundle-wide tallies. Both count events of ONE bundle-wide thing —
+  # the NAT table, and the box's own routing table — so a per-zone copy
+  # would report whichever zone happened to act rather than what the
+  # box does.
+  "fwl_nat_stats", "fwl_route_stats",
+  # The next hops the datapath could not address a forward to, which
+  # `fd` drains and asks the kernel to resolve. Bundle-wide by the same
+  # argument as the tally beside it and by one more of its own: the
+  # neighbour table is the HOST's, two zones behind one uplink want the
+  # same gateway, and the daemon reads ONE queue. A per-zone copy would
+  # make what fd sees depend on which object it opened.
+  "fwl_neigh_wanted",
 )
+# Maps that must reach bpffs under NO name at all. A devmap used to be
+# exempted here as "named per DESTINATION zone and correctly shared",
+# which was a reasonable reading and is now known to be impossible: the
+# kernel forces BPF_F_RDONLY_PROG inside `dev_map_alloc`, libbpf's
+# pin-reuse check compares that against the object's declared
+# `map_flags` of 0, and the SECOND zone object to declare a pinned
+# `fwl_devmap_<dest>` fails to load — which is every gateway with two
+# inside zones behind one uplink. So the emitter stopped pinning them,
+# and a devmap pin appearing under the shared root now means one of two
+# things worth naming: a stale pin left by a bundle compiled before
+# that change, or an emitter that has started pinning them again.
+_NEVER_PINNED_PREFIXES = ("fwl_devmap_",)
 
 
 def audit_pins(pins: list[str], zones: list[str]) -> list[str]:
-  """Pins that look zone-private but carry no zone suffix.
+  """Pins that should not be there under a bundle-global name.
+
+  Two families: a zone-private map carrying no zone suffix (the
+  original defect class — fwl_counters, and then the rate-limit and
+  geoip maps the finding asked to be given the same question), and a
+  map that must never be pinned at all whatever its name.
 
   Structural, and deliberately kept out of the verdict — the verdict
   stays behavioural. This exists so a scenario set that only drives
-  counters cannot report all-clear on a bundle whose rate-limit or
-  geoip maps have the same collision.
+  counters cannot report all-clear on a bundle whose other maps carry
+  the same collision.
   """
   bad: list[str] = []
   for name in sorted(pins):
-    if name in _SHARED_MAP_NAMES or name.startswith("fwl_devmap_"):
+    if name.startswith(_NEVER_PINNED_PREFIXES):
+      bad.append(name)
+      continue
+    if name in _SHARED_MAP_NAMES:
       continue
     if not name.startswith(_PRIVATE_MAP_PREFIXES):
       continue

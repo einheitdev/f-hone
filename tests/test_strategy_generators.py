@@ -454,19 +454,140 @@ def test_nat_conntrack_reply_needs_the_post_nat_tuple():
 def test_nat_conntrack_has_a_negative_control():
   """A family of all-allow cases proves nothing on its own.
 
-  A reply with no preceding outbound packet has nothing tracking it
-  under either key, so `default drop` must take it. Without this arm,
-  a policy that allowed everything would satisfy every other case.
+  Every control ends in a DROP: that final step is the thing being
+  refused, and it is the only step whose verdict the control asserts.
+  Steps before it are setup, and they must all be allowed — a control
+  whose setup silently stopped working would drop for the wrong reason
+  and go on passing, which is the failure mode a control exists to
+  prevent in the cases it guards.
+
+  The sharpest controls need setup. "A reply with no flow behind it
+  drops" is answered by dropping everything; "the flow IS open, the
+  header IS public, and this ICMP query is still refused" is not. So
+  at least one control of each shape is required: one that stands
+  alone, and one that stands on state a positive case built.
   """
   controls = [
-    c for c in _candidates(nat_conntrack, limit=80)
+    c for c in _candidates(nat_conntrack, limit=120)
     if "control" in c.tags
   ]
   assert controls, "nat_conntrack has no negative control arm"
+  standalone = 0
+  with_setup = 0
   for cand in controls:
     doc = yaml.safe_load(cand.pkt_yaml)
-    actions = {s["expected"]["bpf_action"] for s in doc["sequence"]}
-    assert actions == {"drop"}, f"{cand.name}: {actions}"
+    steps = doc["sequence"]
+    assert steps[-1]["expected"]["bpf_action"] == "drop", (
+      f"{cand.name}: a control must end in the refusal it asserts"
+    )
+    setup = {s["expected"]["bpf_action"] for s in steps[:-1]}
+    assert setup <= {"allow"}, f"{cand.name}: setup steps {setup}"
+    if setup:
+      with_setup += 1
+    else:
+      standalone += 1
+  assert standalone, "no control refuses on an empty table"
+  assert with_setup, (
+    "no control refuses while the state it could have matched exists"
+  )
+
+
+def test_icmp_error_cases_assert_both_headers():
+  """An ICMP-error translation that changes one header is not one.
+
+  The outer header alone leaves the error stopping at the firewall.
+  The embedded header alone leaves it describing a connection the
+  receiving host never opened, which that host discards in silence —
+  the same black hole, reached the quiet way. A case that asserted
+  only one of them would pass on half a translation, so every
+  delivering step has to name both.
+  """
+  checked = 0
+  for cand in _candidates(nat_conntrack, limit=120):
+    if "icmp_error" not in cand.tags or "control" in cand.tags:
+      continue
+    doc = yaml.safe_load(cand.pkt_yaml)
+    last = doc["sequence"][-1]
+    want = last["expected"].get("output_packet") or {}
+    outer = {"src_ip", "dst_ip"} & set(want)
+    inner = {k for k in want if k.startswith("inner_")}
+    assert outer and inner, f"{cand.name}: asserts {sorted(want)}"
+    checked += 1
+  assert checked, "the ICMP-error arm has no delivering cases"
+
+
+def test_icmp_error_arm_pays_for_the_checksum_update():
+  """At least one case must move an embedded PORT.
+
+  The ICMP checksum covers the embedded IP header, whose own checksum
+  absorbs an address change exactly — so an address-only translation
+  leaves the ICMP checksum correct without ever touching it, and a NAT
+  that never updated it passes every masquerade case in this arm. Only
+  a case where the embedded PORT changes holds that update to account,
+  because a port is not covered by the embedded IP checksum.
+
+  Found by mutation: deleting the ICMP checksum update left every
+  address-only case green.
+  """
+  moved = []
+  for cand in _candidates(nat_conntrack, limit=120):
+    if "icmp_error" not in cand.tags or "control" in cand.tags:
+      continue
+    doc = yaml.safe_load(cand.pkt_yaml)
+    last = doc["sequence"][-1]
+    want = last["expected"].get("output_packet") or {}
+    builder = last["builder"]
+    for field, key in (("inner_src_port", "inner_src_port"),
+                       ("inner_dst_port", "inner_dst_port")):
+      if key not in want:
+        continue
+      if f"{field}={want[key]})" in builder or \
+         f"{field}={want[key]}," in builder:
+        continue  # unchanged by the translation
+      moved.append(cand.name)
+      break
+  assert moved, (
+    "no ICMP-error case moves an embedded port, so the ICMP checksum "
+    "update is never exercised"
+  )
+
+
+def test_icmp_error_controls_are_one_field_from_the_positive_case():
+  """The controls have to be near-misses, or they measure nothing.
+
+  A drop case built from a different policy, a different peer or a
+  different packet shape proves only that the firewall drops
+  something. These differ from the case they guard in one field —
+  the embedded port, the ICMP type, the state list — so what separates
+  admitted from refused is exactly the thing under test.
+  """
+  by_tag = {}
+  for cand in _candidates(nat_conntrack, limit=200):
+    if "icmp_error" not in cand.tags:
+      continue
+    by_tag.setdefault("control" in cand.tags, []).append(cand)
+  positives = by_tag.get(False, [])
+  controls = by_tag.get(True, [])
+  assert positives and controls
+  masq_positive = next(
+    c for c in positives if "related" in c.tags
+  )
+  # Same policy text as the positive case, for every control that is
+  # not the deliberate `== established` one.
+  for cand in controls:
+    if "established alone" in cand.rationale:
+      assert "in [established, related]" not in cand.fw_source, (
+        f"{cand.name}: the point of this control is the state list"
+      )
+      continue
+    if "cold icmp error" in cand.rationale or "icmp query" in \
+        cand.rationale or "forged icmp query" in cand.rationale or \
+        "icmp error other flow" in cand.rationale:
+      assert "in [established, related]" in cand.fw_source, (
+        f"{cand.name}: a control under a different policy measures "
+        "the policy, not the classifier"
+      )
+  assert "in [established, related]" in masq_positive.fw_source
 
 
 def test_nat_conntrack_never_pre_seeds_conntrack_or_mappings():
