@@ -104,8 +104,13 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="conntrack probes only the forward 5-tuple — reply "
                 "traffic classifies as NEW instead of established",
     target="emitter.py",
-    find="if (!_ct_v) _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);",
-    replace="if (0) _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);",
+    # Re-anchored 2026-11-29: the reverse probe became a block that also
+    # records the direction (`_ct_rev = 1`), so the one-liner no longer
+    # exists. Skipping the block skips both, which is the same defect.
+    find="        if (!_ct_v) {\n"
+         "          _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);",
+    replace="        if (0) {\n"
+            "          _ct_v = bpf_map_lookup_elem(&conntrack, &_ct_r);",
     oracle="bpf",
     requires="conntrack",
   ),
@@ -206,13 +211,18 @@ CATALOGUE: tuple[Mutation, ...] = (
     description="geoip lookup returns true when the prefix is ABSENT "
                 "— every country match is inverted",
     target="emitter.py",
-    # The v4 and v6 helpers end identically; anchor through the v4
-    # key initialiser above it.
-    find="""    .prefixlen = 32,
+    # The v4 and v6 helpers end identically, and since named tables
+    # (`fwl_tbl_<id>_v4`) the v4 key initialiser is emitted twice as
+    # well. Re-anchored 2026-11-29 through the geoip helper's own name.
+    find="""int fwl_geoip_{call.call_index}_v4(__u32 ip) {{
+  struct {trie}_key key = {{
+    .prefixlen = 32,
     .ip = bpf_htonl(ip),
   }};
   return bpf_map_lookup_elem(&{trie}, &key) != 0;""",
-    replace="""    .prefixlen = 32,
+    replace="""int fwl_geoip_{call.call_index}_v4(__u32 ip) {{
+  struct {trie}_key key = {{
+    .prefixlen = 32,
     .ip = bpf_htonl(ip),
   }};
   return bpf_map_lookup_elem(&{trie}, &key) == 0;""",
@@ -430,16 +440,32 @@ CATALOGUE: tuple[Mutation, ...] = (
                 "ABSENT — every v6 country match is inverted while the "
                 "v4 one stays correct",
     target="emitter.py",
-    find=(
-      "  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;"
-      "\n  return bpf_map_lookup_elem(&{trie}, "
-      "&key) != 0;"
-    ),
-    replace=(
-      "  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;"
-      "\n  return bpf_map_lookup_elem(&{trie}, "
-      "&key) == 0;"
-    ),
+    # Re-anchored 2026-11-29 through the helper's name: named tables
+    # emit a v6 lookup with the same byte-by-byte tail.
+    find="""int fwl_geoip_{call.call_index}_v6(
+    __u64 hi, __u64 lo) {{
+  struct {trie}_key key = {{ .prefixlen = 128 }};
+  key.ip[0]  = (hi >> 56) & 0xff; key.ip[1]  = (hi >> 48) & 0xff;
+  key.ip[2]  = (hi >> 40) & 0xff; key.ip[3]  = (hi >> 32) & 0xff;
+  key.ip[4]  = (hi >> 24) & 0xff; key.ip[5]  = (hi >> 16) & 0xff;
+  key.ip[6]  = (hi >>  8) & 0xff; key.ip[7]  = (hi      ) & 0xff;
+  key.ip[8]  = (lo >> 56) & 0xff; key.ip[9]  = (lo >> 48) & 0xff;
+  key.ip[10] = (lo >> 40) & 0xff; key.ip[11] = (lo >> 32) & 0xff;
+  key.ip[12] = (lo >> 24) & 0xff; key.ip[13] = (lo >> 16) & 0xff;
+  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;
+  return bpf_map_lookup_elem(&{trie}, &key) != 0;""",
+    replace="""int fwl_geoip_{call.call_index}_v6(
+    __u64 hi, __u64 lo) {{
+  struct {trie}_key key = {{ .prefixlen = 128 }};
+  key.ip[0]  = (hi >> 56) & 0xff; key.ip[1]  = (hi >> 48) & 0xff;
+  key.ip[2]  = (hi >> 40) & 0xff; key.ip[3]  = (hi >> 32) & 0xff;
+  key.ip[4]  = (hi >> 24) & 0xff; key.ip[5]  = (hi >> 16) & 0xff;
+  key.ip[6]  = (hi >>  8) & 0xff; key.ip[7]  = (hi      ) & 0xff;
+  key.ip[8]  = (lo >> 56) & 0xff; key.ip[9]  = (lo >> 48) & 0xff;
+  key.ip[10] = (lo >> 40) & 0xff; key.ip[11] = (lo >> 32) & 0xff;
+  key.ip[12] = (lo >> 24) & 0xff; key.ip[13] = (lo >> 16) & 0xff;
+  key.ip[14] = (lo >>  8) & 0xff; key.ip[15] = (lo      ) & 0xff;
+  return bpf_map_lookup_elem(&{trie}, &key) == 0;""",
     oracle="bpf",
     requires="geoip",
   ),
