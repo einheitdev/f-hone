@@ -52,6 +52,20 @@ class CorpusVerdict:
     """
     return self.total > 0 and self.passed == self.total
 
+  @property
+  def unverified(self) -> list[CaseVerdict]:
+    """Cases that passed with at least one oracle skipped.
+
+    `fwl test` counts such a case as passed, and on its own terms that
+    is right: nothing it ran disagreed. But a corpus run unprivileged
+    skips the BPF oracle on every case, and then "1291/1291 passed"
+    means only that the interpreter agrees with the spec -- the half
+    that never touches the emitted program. A skipped oracle never
+    counts as a pass, so these are kept apart from the ones that held.
+    """
+    return [c for c in self.cases
+            if c.passed and "skip" in c.oracles.values()]
+
 
 _HEADER_RE = re.compile(
   r"^(?P<status>PASS|FAIL)\s+(?P<file>\S+\.pkt)\s+\((?P<name>.*)\)\s*$"

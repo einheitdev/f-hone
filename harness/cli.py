@@ -140,12 +140,19 @@ def main() -> None:
   "--timeout", type=float, default=600.0,
   help="Wall-clock seconds before killing the run (default: 600).",
 )
-def regress(corpus: Path, fwl_bin: str | None, timeout: float) -> None:
+@click.option(
+  "--allow-skip", is_flag=True, default=False,
+  help="Exit 0 even when an oracle was skipped (e.g. BPF without root). "
+       "Without it a skipped oracle fails the run.",
+)
+def regress(corpus: Path, fwl_bin: str | None, timeout: float,
+            allow_skip: bool) -> None:
   """Run the regression corpus against fwl. CI / pre-merge target.
 
   Shells out to `fwl test <corpus>` and prints a per-case verdict.
-  Exits non-zero if any case fails — same contract as `fwl test`,
-  with hone-style formatting on top.
+  Exits 1 if any case fails, and 2 if every case passed but some
+  oracle was skipped -- a skipped oracle is not a pass, so an
+  unprivileged run is not green unless --allow-skip says so.
   """
   try:
     bin_path = resolve_fwl_bin(fwl_bin)
@@ -154,8 +161,24 @@ def regress(corpus: Path, fwl_bin: str | None, timeout: float) -> None:
     sys.exit(1)
   verdict = run_corpus(bin_path, corpus, timeout=timeout)
   format_corpus_results(verdict, _console)
+  sys.exit(regress_exit_code(verdict, allow_skip, _console))
+
+
+def regress_exit_code(verdict, allow_skip: bool, console) -> int:
+  """The exit status `hone regress` owes its caller for `verdict`."""
   if not verdict.all_passed:
-    sys.exit(1)
+    return 1
+  unverified = verdict.unverified
+  if not unverified:
+    return 0
+  skipped = sorted({name for c in unverified
+                    for name, st in c.oracles.items() if st == "skip"})
+  console.print(
+    f"[yellow]{len(unverified)}/{verdict.total} case(s) passed with "
+    f"an oracle skipped ({', '.join(skipped)}): they are unverified, "
+    f"not green.[/yellow] Run as root for BPF_PROG_RUN, or pass "
+    f"--allow-skip to accept a partial run.")
+  return 0 if allow_skip else 2
 
 
 @main.command()
