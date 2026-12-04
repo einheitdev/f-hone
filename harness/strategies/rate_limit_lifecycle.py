@@ -176,12 +176,15 @@ def _side_effect_steps(name, fw, builder, counter, steps, tags):
 def _side_effect_climb() -> Iterator[Candidate]:
   """A `count` GATED by a rate limit: the bucket climbs or it does not.
 
-  `_emit_rate_limit_side_effect` and `_emit_rate_limit_gate` share
-  their opening lines verbatim but are different emitters, and the
-  corpus reaches them through different policies: a rate-limited
-  `drop` returns, a rate-limited `count` keeps going. 260 corpus cases
-  use rate_limit and none observed the side-effect emitter's bucket
-  (`hone selftest` mutation `rate_limit_side_effect_bucket_frozen`).
+  `_emit_rate_limit_side_effect` and `_emit_rate_limit_gate` are
+  different emitters, and the corpus reaches them through different
+  policies: a rate-limited `drop` returns, a rate-limited `count`
+  keeps going. 260 corpus cases once used rate_limit and none observed
+  the side-effect emitter's bucket. Both now count through one
+  template per precision, so a frozen bucket is caught through the
+  gate too; what stays the side effect's own is the comparison that
+  fires it (`hone selftest` mutation
+  `rate_limit_side_effect_fires_late`), and only a counter can see it.
 
   With `rate_limit(T)` the effect fires from the (T+1)-th matching
   packet on, because the gate compares the count BEFORE this packet.

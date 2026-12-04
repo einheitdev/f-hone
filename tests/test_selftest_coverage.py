@@ -86,6 +86,34 @@ def test_scan_finds_features_in_sequence_steps(tmp_path):
   assert cov.count("counter_changes") == 1
 
 
+def _rl_case(modifier: str) -> str:
+  """A one-packet rate_limit case whose modifier is `modifier`."""
+  return (
+    'name: "rl"\n'
+    "source_fw: |\n"
+    "  @xdp(eth0)\n"
+    f"  drop if pkt.proto == tcp limited by {modifier}\n"
+    "  default allow\n"
+    "test_packet:\n"
+    '  builder: tcp(src_ip="1.2.3.4", dst_ip="5.6.7.8", dst_port=22)\n'
+    "expected:\n"
+    "  bpf_action: allow\n"
+  )
+
+
+def test_per_cpu_rate_limit_is_its_own_feature(tmp_path):
+  """Exact is the default; only an explicit opt-out counts as per_cpu."""
+  root = _corpus(
+    tmp_path,
+    default=_rl_case("rate_limit(2, per=src_ip)"),
+    exact=_rl_case("rate_limit(2, per=src_ip, precision=exact)"),
+    per_cpu=_rl_case("rate_limit(2, per=src_ip, precision = per_cpu)"),
+  )
+  cov = coverage.scan(root)
+  assert cov.count("rate_limit") == 3
+  assert cov.count("rate_limit_per_cpu") == 1
+
+
 def test_scan_merges_multiple_roots(tmp_path):
   a = _corpus(tmp_path / "a", nat=_NAT_CASE)
   b = _corpus(tmp_path / "b", plain=_PLAIN_CASE)
