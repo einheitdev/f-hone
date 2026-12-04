@@ -105,6 +105,13 @@ FEATURES: dict[str, tuple[str, Probe]] = {
     "exercises a rate_limit gate",
     lambda doc, raw: "rate_limit" in _source(doc),
   ),
+  # `precision=exact` is the default, so `rate_limit` above stands for
+  # the exact bucket; the per-CPU one is a separate template and map
+  # type that only an explicit opt-out compiles.
+  "rate_limit_per_cpu": (
+    "exercises a `precision=per_cpu` rate_limit bucket",
+    lambda doc, raw: "precision=per_cpu" in _source(doc).replace(" ", ""),
+  ),
   "conntrack": (
     "queries conntrack state",
     lambda doc, raw: "conntrack(" in _source(doc),

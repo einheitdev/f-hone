@@ -103,6 +103,14 @@ class WriteSite:
   gates: tuple[str, ...] = ()
 
 
+# The Tier-1 rate_limit emitters branch on `precision=`, and each
+# branch splices in its bucket count and then compares. A splice line
+# plus the comparison names exactly one of the four branches; the
+# comparison alone, or the body alone, appears once per precision.
+_RL_EXACT_COUNT = '    {_rl_exact_count(rl_map, ovf, "    ")}\n'
+_RL_PER_CPU_COUNT = '    {_rl_per_cpu_count(rl_map, ovf, "    ")}\n'
+_RL_THEN = "    if (cur >= {mod.threshold}) {{\n      "
+
 # Derived by walking every map write, ring-buffer submit, atomic add and
 # packet-field assignment the emitter can produce. Keep it exhaustive:
 # a write missing from this table is a write nobody is asking the
@@ -127,13 +135,16 @@ WRITE_SITES: tuple[WriteSite, ...] = (
     # Planting one per gate found a survivor at the second: 142 cases
     # exercise conntrack and none of them notices that an explicit
     # `default allow` opens no entry, while this row read COVERED
-    # throughout — for the second time.
+    # throughout — for the second time. Since f 665582e the fourth is
+    # emitted twice, once per rate_limit `precision=` branch, so it is
+    # declared twice below.
     gates=(
       'create = ct_create if rule.action == ast.Action.ALLOW else ""',
       'create = ct_create if zp.default.action == ast.Action.ALLOW'
       ' else ""',
       'return f"{indent}{ctx.ct_create}return XDP_PASS;\\n"',
-      "      {ct_create}return {ret};",
+      _RL_EXACT_COUNT + _RL_THEN + "{ct_create}return {ret};",
+      _RL_PER_CPU_COUNT + _RL_THEN + "{ct_create}return {ret};",
     ),
   ),
   WriteSite(
@@ -164,26 +175,45 @@ WRITE_SITES: tuple[WriteSite, ...] = (
     observes=("nat", "multi_packet", "output_packet"),
     mutations=("nat_ingress_mapping_not_installed",),
   ),
+  # Since f 665582e a bucket is counted by one template per precision,
+  # and every rate_limit emitter splices in the template its rule's
+  # `precision=` names: the returning gate, the side effect and the
+  # Tier-2 helper. So the write is one site per PRECISION, reached
+  # through three emitters each. The gates below are those splices;
+  # the side-effect one is the path that was once observed by nothing
+  # (260 cases used rate_limit and none caught its bucket frozen), and
+  # `rate_limit_side_effect_fires_late` is the mutation that still asks
+  # about it now that a frozen bucket is caught through the gate.
   WriteSite(
     name="rate_limit_bucket",
-    writes="the per-key count and timestamp in `fwl_rl_map_<n>`",
-    written_at="emitter.py `_emit_rate_limit_gate` / `_side_effect`",
+    writes="the per-key count and timestamp of a `precision=exact` "
+           "bucket (the default), a shared hash under bpf_spin_lock",
+    written_at="emitter.py `RL_EXACT_TEMPLATE`, via `_rl_exact_count`",
     read_back_by="the same gate's lookup on a later packet",
     uses=("rate_limit",),
     observes=("rate_limit", "multi_packet"),
-    mutations=(
-      "rate_limit_bucket_never_increments",
-      "rate_limit_side_effect_bucket_frozen",
-    ),
-    # Two emitters write this bucket and they share their opening
-    # lines verbatim, which is why one mutation covered both for a
-    # while by accident and neither by design. The returning gate is
-    # observed by 19_rate_limit_lifecycle; the side-effect gate is
-    # observed by nothing — 260 cases use rate_limit and none catches
-    # a frozen bucket on that path.
+    mutations=("rate_limit_exact_bucket_frozen",),
     gates=(
-      "      {ct_create}return {ret};",
-      "      {side_effect}",
+      _RL_EXACT_COUNT + _RL_THEN + "{ct_create}return {ret};",
+      _RL_EXACT_COUNT + _RL_THEN + "{side_effect}",
+      '{_rl_exact_count(rl_map, ovf, "  ")}',
+    ),
+  ),
+  WriteSite(
+    name="rate_limit_bucket_per_cpu",
+    writes="the per-key count and timestamp of a `precision=per_cpu` "
+           "bucket, this CPU's copy in a per-CPU hash",
+    written_at="emitter.py `RL_PER_CPU_TEMPLATE`, via "
+               "`_rl_per_cpu_count`",
+    read_back_by="the same gate's lookup on a later packet on the same "
+                 "CPU",
+    uses=("rate_limit_per_cpu",),
+    observes=("rate_limit_per_cpu", "multi_packet"),
+    mutations=("rate_limit_per_cpu_bucket_frozen",),
+    gates=(
+      _RL_PER_CPU_COUNT + _RL_THEN + "{ct_create}return {ret};",
+      _RL_PER_CPU_COUNT + _RL_THEN + "{side_effect}",
+      '{_rl_per_cpu_count(rl_map, ovf, "  ")}',
     ),
   ),
   WriteSite(

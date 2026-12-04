@@ -53,6 +53,12 @@ class Mutation:
   expect_detected: bool = True
 
 
+# The line that splices a precision=exact bucket count into a Tier-1
+# rate_limit emitter. Both emitters (the returning gate and the side
+# effect) branch on `precision=` and each branch calls its count, so
+# this line plus the comparison and body after it names exactly one of
+# their four branches.
+_RL_EXACT_COUNT = '    {_rl_exact_count(rl_map, ovf, "    ")}\n'
 CATALOGUE: tuple[Mutation, ...] = (
   Mutation(
     id="action_swap",
@@ -64,12 +70,18 @@ CATALOGUE: tuple[Mutation, ...] = (
   ),
   Mutation(
     id="rate_limit_off_by_one",
-    description="rate_limit fires one packet late (>= becomes >)",
+    description="a rate_limit gate on the default precision=exact "
+                "fires one packet late (>= becomes >)",
     target="emitter.py",
-    # Two gates share the `cur >= threshold` test; the returning one
-    # is the actual drop decision, so anchor on its body.
-    find="if (cur >= {mod.threshold}) {{\n      {ct_create}return {ret};",
-    replace="if (cur > {mod.threshold}) {{\n      {ct_create}return {ret};",
+    # Four Tier-1 sites share the `cur >= threshold` test: the
+    # returning gate and the side effect, each with an exact and a
+    # per_cpu branch. The returning gate is the drop decision, and
+    # exact is the precision a policy gets unless it opts out, so
+    # anchor on that branch through the count call before it.
+    find=_RL_EXACT_COUNT
+    + "    if (cur >= {mod.threshold}) {{\n      {ct_create}return {ret};",
+    replace=_RL_EXACT_COUNT
+    + "    if (cur > {mod.threshold}) {{\n      {ct_create}return {ret};",
     oracle="bpf",
     requires="rate_limit",
   ),
@@ -316,33 +328,48 @@ CATALOGUE: tuple[Mutation, ...] = (
   # rate_limit case pre-seeds `state.rate_limit` and reads the seed
   # back on a single packet, so the bucket UPDATE has never been
   # exercised.
+  #
+  # Since f 665582e the bucket is counted by one template per
+  # precision -- RL_EXACT_TEMPLATE (a shared hash under bpf_spin_lock,
+  # the default) and RL_PER_CPU_TEMPLATE (`precision=per_cpu`) -- and
+  # every rate_limit emitter splices one of them in: the returning
+  # gate, the side effect and the Tier-2 helper alike. So the write is
+  # one site per PRECISION now, not one per emitter, and freezing a
+  # template freezes every emitter that uses it. `st->count = cur + 1;`
+  # appears once in each template; the line after it tells them apart.
   Mutation(
-    id="rate_limit_bucket_never_increments",
-    description="the rate_limit bucket is written back unchanged, so "
-                "a flow never accumulates and the limit never trips",
+    id="rate_limit_exact_bucket_frozen",
+    description="a precision=exact bucket is written back unchanged "
+                "under its lock, so a flow never accumulates and the "
+                "limit never trips",
     target="emitter.py",
-    # Built by concatenation, not a triple-quote: this is verbatim
-    # emitter source and the first line is over 80 columns there. The
-    # trailing gate lines disambiguate it from the byte-identical
-    # opening of the side-effect emitter.
     find=(
-      "    struct fwl_rl_state new_st = "
-      "{{ .ts = cur_ts, .count = cur + 1 }};\n"
-      "    int upd_rc = bpf_map_update_elem(\n"
-      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
-      "    if (cur >= {mod.threshold}) {{\n"
-      "      {ct_create}return {ret};"
+      "{i}  st->count = cur + 1;\n"
+      "{i}  bpf_spin_unlock(&st->lock);"
     ),
     replace=(
-      "    struct fwl_rl_state new_st = "
-      "{{ .ts = cur_ts, .count = cur }};\n"
-      "    int upd_rc = bpf_map_update_elem(\n"
-      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
-      "    if (cur >= {mod.threshold}) {{\n"
-      "      {ct_create}return {ret};"
+      "{i}  st->count = cur;\n"
+      "{i}  bpf_spin_unlock(&st->lock);"
     ),
     oracle="bpf",
     requires="rate_limit",
+  ),
+  Mutation(
+    id="rate_limit_per_cpu_bucket_frozen",
+    description="a precision=per_cpu bucket already present on this CPU "
+                "is written back unchanged, so the count sticks at the "
+                "insert's 1 and `rate_limit(N)` for N >= 2 never trips",
+    target="emitter.py",
+    find=(
+      "{i}  st->count = cur + 1;\n"
+      "{i}}} else {{"
+    ),
+    replace=(
+      "{i}  st->count = cur;\n"
+      "{i}}} else {{"
+    ),
+    oracle="bpf",
+    requires="rate_limit_per_cpu",
   ),
   # Zones were the last v0.4 surface with no generator. This is the
   # control on the cases zone_dispatch mints: `pkt.zone ==` folds at
@@ -400,34 +427,30 @@ CATALOGUE: tuple[Mutation, ...] = (
     oracle="bpf",
     requires="multidef",
   ),
-  # rate_limit is emitted by TWO functions that share their opening
-  # lines verbatim: `_emit_rate_limit_gate` (the rule RETURNS when the
-  # rate is exceeded) and `_emit_rate_limit_side_effect` (a count/log
-  # fires instead, and the rule keeps going).
-  # `rate_limit_bucket_never_increments` anchors the first. This is its
-  # sibling, and the corpus reaches the two through different policies.
+  # rate_limit is emitted by TWO functions: `_emit_rate_limit_gate`
+  # (the rule RETURNS when the rate is exceeded) and
+  # `_emit_rate_limit_side_effect` (a count/log fires instead, and the
+  # rule keeps going). The corpus reaches the two through different
+  # policies, and the side effect was once observed by nothing: 260
+  # cases used rate_limit and none caught its bucket frozen.
+  #
+  # The bucket write is shared now (the two `_bucket_frozen` mutations
+  # above freeze it for both emitters at once, so a returning gate
+  # alone catches them), which leaves the side-effect path observable
+  # only through what is still its own: the comparison that decides
+  # whether the gated effect fires. Planting the defect there keeps
+  # the original question -- does anything watch the side effect? --
+  # honest. Exact branch, as for `rate_limit_off_by_one`.
   Mutation(
-    id="rate_limit_side_effect_bucket_frozen",
-    description="a rate-limited SIDE EFFECT (count/log) writes its "
-                "bucket back unchanged — the gated effect never fires "
-                "however much traffic arrives",
+    id="rate_limit_side_effect_fires_late",
+    description="a rate-limited SIDE EFFECT (count/log) on the default "
+                "precision=exact fires one packet late (>= becomes >), "
+                "while the returning gate stays correct",
     target="emitter.py",
-    find=(
-      "    struct fwl_rl_state new_st = "
-      "{{ .ts = cur_ts, .count = cur + 1 }};\n"
-      "    int upd_rc = bpf_map_update_elem(\n"
-      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
-      "    if (cur >= {mod.threshold}) {{\n"
-      "      {side_effect}"
-    ),
-    replace=(
-      "    struct fwl_rl_state new_st = "
-      "{{ .ts = cur_ts, .count = cur }};\n"
-      "    int upd_rc = bpf_map_update_elem(\n"
-      "      &{rl_map}, &rl_key, &new_st, BPF_ANY);{ovf}\n"
-      "    if (cur >= {mod.threshold}) {{\n"
-      "      {side_effect}"
-    ),
+    find=_RL_EXACT_COUNT
+    + "    if (cur >= {mod.threshold}) {{\n      {side_effect}",
+    replace=_RL_EXACT_COUNT
+    + "    if (cur > {mod.threshold}) {{\n      {side_effect}",
     oracle="bpf",
     requires="rate_limit",
   ),
