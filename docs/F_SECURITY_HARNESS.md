@@ -80,7 +80,7 @@ When the bug is in the user's rule program, the oracle is the user's intent. "I 
        │  └───────────┬───────┴──┴───────────────────┘  │
        │              │                                  │
        │      ┌───────┴────────────┐                     │
-       │      │  Solr (retrieval)  │                     │
+       │      │  Knowledge index   │                     │
        │      │                    │                     │
        │      │  - facet search    │                     │
        │      │  - vector search   │                     │
@@ -297,15 +297,15 @@ This context is included in the LLM prompt. The model's general reasoning + the 
 
 The mechanism that makes this work at scale is the retrieval backend below. Without it, the feedback loop is theoretical — the knowledge base is a pile of markdown files the LLM can't efficiently consult. With it, every agent round starts with the 15-20 most relevant past findings already surfaced.
 
-### Retrieval Backend (Solr)
+### Retrieval Backend (the knowledge index)
 
 The knowledge base lives as markdown files in git. For humans browsing, that's the right format. For agents querying, markdown is useless — grepping thousands of files per round won't work, and shoving everything into the LLM context won't either (cost + context length).
 
-A retrieval layer bridges the two. Solr is the right choice because the findings are structured text with natural fields — protocol, rule pattern, severity, affected function, PoC bytes. Solr's faceted search and field-weighted queries map to exactly the kinds of questions an agent needs to ask. Add embedding fields for semantic similarity and you get both precise and fuzzy retrieval in one system.
+A retrieval layer bridges the two. The findings are structured text with natural fields — protocol, rule pattern, severity, affected function, PoC bytes — so the layer has to filter on fields, rank by keywords, and match by meaning, in one query. hone does this in-process: a pure-Python BM25 index that always works, and on top of it [muninn](https://github.com/KRuskowski/muninn), an embedded vector database and full-text engine that adds field filters, stemming and hybrid (keyword + vector) search. There is no service to run; an earlier design used a search server in a container, and a retrieval layer that has to be up is one that is down when the hunt starts. `docs/HONE_REPO_DESIGN.md` has the schema.
 
 **Index structure:**
 
-Each finding, miss, and pattern is indexed as a Solr document with fields like:
+Each finding, miss, and pattern is indexed as one document with fields like:
 
 ```
 id:              finding/2026-04-18-wg-truncate
@@ -318,11 +318,11 @@ pattern_tags:    [claimed-vs-actual-length, off-by-one]
 status:          open | fixed | false-positive
 summary:         <short text>
 body:            <full markdown>
-embedding:       <vector, 768-dim from sentence transformer>
-created:         2026-04-18
+embedding:       <vector, 384-dim from a local embedding model>
+created:         2026-04-18   (stored as epoch seconds)
 ```
 
-The embedding field is computed once per document from the summary + body and stored in a dense vector field. Solr supports k-nearest-neighbor queries over vector fields alongside regular keyword search.
+The embedding is computed once per document (again only when its content changes) from the title, summary and body, and stored with it. muninn answers nearest-neighbour queries over the vectors alongside keyword search and fuses the two rankings.
 
 **Retrieval at round start:**
 
@@ -330,23 +330,21 @@ When an agent pod begins a round on a `.fw` file, the controller:
 
 1. Extracts features from the rule: protocols used (`pkt.tcp.*` → tcp), built-ins called (`rate_limit` → rate_limit), control flow shape (nested conditionals, tail calls, etc.).
 
-2. Constructs a Solr query combining structured filters and semantic search:
+2. Asks the knowledge index two questions:
 
 ```
-# Structured filter
-q: (protocol:tcp OR protocol:udp) AND built_ins:rate_limit
-fq: NOT status:false-positive
-fq: NOT status:duplicate
+# Closest to the target: hybrid search (keywords + vector)
+text:   words from the rule's comments, name, protocols, built-ins, fields
+filter: type in (finding, miss, pattern), status not in (false-positive, duplicate)
+k:      5
 
-# Semantic boost
-knn: embedding_field LIKE rule_summary_embedding
-
-# Sort
-sort: score desc, severity desc, created desc
-rows: 20
+# Same surface: structured filter, newest first
+filter: protocol = each protocol used AND builtins = each built-in called
+        AND status not in (false-positive, duplicate)
+order:  created desc
 ```
 
-3. Returns the top 20 results — mix of exact-match findings (structured) and semantically-similar ones (vector). Plus the patterns those findings cluster into.
+3. Returns up to 20 results — the closest documents first, then the newest ones for the same surface, without repeats.
 
 4. Injects a summarized version into the LLM's context: "Here are 15 bugs found in similar rules. Here are 4 patterns abstracted from them. Here are 3 hypotheses that were tried on similar rules and falsified (don't re-propose them)."
 
@@ -368,28 +366,28 @@ Rough economics after the knowledge base matures (say, 100+ indexed findings and
 | Novel findings (non-rediscovery) | Mixed | Higher |
 | Coverage of subtle bugs | Low | Better |
 
-The retrieval layer pays for itself within the first few weeks of operation. The infrastructure cost is negligible — Solr runs on the same VM as the harness controller, memory footprint is maybe 500MB for 10K findings, query latency is a few milliseconds.
+The retrieval layer pays for itself within the first few weeks of operation. The infrastructure cost is negligible — the index runs inside the harness process, takes about 2 MB on disk for 86 documents, and answers in well under a millisecond by keywords and in about 5 ms with the query embedded.
 
 **Indexing pipeline:**
 
-Every time a finding, miss, or pattern is committed to the knowledge-base git repo, a post-commit hook indexes it:
+Whoever opens the index brings it in step with the markdown first — every hunt, every `hone kb search`, or `hone index` by hand:
 
 ```
-git commit → hook fires → read changed markdown files →
-  parse front-matter fields + body →
-  compute embedding (sentence-transformer API or local model) →
-  Solr update
+read every markdown file → hash it → compare with the index →
+  parse front-matter fields + body of the changed ones →
+  compute their embeddings (local model) →
+  one atomic write: upsert the changed, delete the removed
 ```
 
-The index stays in sync with the git repo. Recovery from index loss is straightforward: delete the Solr index, walk the git history, reindex everything. The git repo is the source of truth; Solr is a derived view.
+No hook, no daemon. Recovery from index loss is straightforward: delete the index directory and the next run rebuilds it (`hone index --full` does the same on purpose). The git repo is the source of truth; the index is a derived view.
 
 **Federation implications:**
 
-When multiple f operators run their own harnesses (Phase 5), each has its own local Solr index over their own findings. Shared patterns can be published back to the central knowledge base, which the central Solr indexes. Operators can query the central index for patterns before their agents run, getting the benefit of fleet-wide bug discovery without sharing their specific findings.
+When multiple f operators run their own harnesses (Phase 5), each has its own local index over their own findings. Shared patterns can be published back to the central knowledge base, which the central index covers. Operators can query the central index for patterns before their agents run, getting the benefit of fleet-wide bug discovery without sharing their specific findings.
 
 **Retrieval as a public API:**
 
-The public knowledge base website (Phase 3) can expose the Solr query interface directly. Security researchers auditing f can query "show me all findings related to protocol parsers" and get a structured list. This is more useful than browsing markdown files and again serves as a trust signal — the knowledge is organized, searchable, and verifiable.
+The public knowledge base website (Phase 3) can expose the index's query interface (muninn also runs as an HTTP server with read-only roles). Security researchers auditing f can query "show me all findings related to protocol parsers" and get a structured list. This is more useful than browsing markdown files and again serves as a trust signal — the knowledge is organized, searchable, and verifiable.
 
 ### Pattern Abstraction (the critical move)
 

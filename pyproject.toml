@@ -29,9 +29,18 @@ dependencies = [
 fuzz = [
   "scapy>=2.5",
 ]
-retrieval = [
-  "pysolr>=3.9",
-  "sentence-transformers>=2.5",
+# The knowledge index on muninn (https://github.com/KRuskowski/muninn),
+# an embedded search engine: no server, a directory of files. Optional
+# because its wheels cover Linux and Windows only; without it the kb
+# is searched by the in-memory BM25 index (harness/kb/index.py).
+index = [
+  "muninn-vectordb>=1.2,<2",
+]
+# `index` plus a local embedding model (ONNX on the CPU, ~65 MB, fetched
+# once by `hone index`), which turns kb search into hybrid search.
+semantic = [
+  "muninn-vectordb>=1.2,<2",
+  "fastembed>=0.9,<1",
 ]
 dev = [
   "pytest>=8.0",

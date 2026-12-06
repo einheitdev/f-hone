@@ -1,7 +1,7 @@
 """Cross-program transfer engine.
 
 Builds on `harness/agents/features.py` (which already extracts
-surface features for Solr keying) — same primitive, but here we
+surface features for keying the knowledge index) — same primitive, but here we
 compare two programs' feature sets to decide whether a finding's
 PoC is worth replaying against a candidate.
 

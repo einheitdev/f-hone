@@ -14,9 +14,9 @@ github.com/KRuskowski/f-knowledge-base   # findings, misses, patterns, corpus
 
 **fwl** is the compiler. The harness calls it via subprocess (`fwl compile`, `fwl interpret`) and imports its packet builder for BPF_PROG_RUN. The harness does not modify the compiler; it exercises it.
 
-**hone** is the tooling: controller, agent pods, Solr integration, indexing pipeline, discovery strategies. Python. Depends on `fwl` being installed.
+**hone** is the tooling: controller, agent pods, the knowledge index, discovery strategies. Python. Depends on `fwl` being installed.
 
-**f-knowledge-base** is a data repo. Markdown findings, `.pkt` corpus files, pattern docs. No code. Version-controlled, diffable, publishable. The harness reads from it (via Solr index) and writes to it (new findings, new corpus entries). The public-facing security website renders from this repo.
+**f-knowledge-base** is a data repo. Markdown findings, `.pkt` corpus files, pattern docs. No code. Version-controlled, diffable, publishable. The harness reads from it (via the knowledge index) and writes to it (new findings, new corpus entries). The public-facing security website renders from this repo.
 
 Keeping the knowledge base separate means:
 - Operators can fork it for their own deployments without forking the harness code
@@ -69,12 +69,14 @@ hone/
 │   │   ├── stateful_chains.py         # strategy 5: multi-packet attack sequences
 │   │   └── regression.py              # strategy 6: run corpus, no discovery
 │   │
-│   ├── retrieval/
+│   ├── kb/
 │   │   ├── __init__.py
-│   │   ├── solr_client.py             # query interface for agent context retrieval
-│   │   ├── indexer.py                 # git → parse markdown → compute embedding → Solr update
-│   │   ├── embeddings.py              # sentence-transformer embedding computation
-│   │   └── schema.py                  # Solr schema definition (fields, types, vector config)
+│   │   ├── index.py                   # in-memory BM25 index: the floor that always works
+│   │   ├── muninn_index.py            # the same interface on muninn (embedded engine, vectors)
+│   │   ├── embed.py                   # local embedding model (fastembed), optional
+│   │   ├── factory.py                 # open_index(): muninn if it can, BM25 if not
+│   │   ├── context.py                 # prior knowledge for the hunt prompt
+│   │   └── server.py                  # MCP tools the hunt agent calls
 │   │
 │   ├── knowledge/
 │   │   ├── __init__.py
@@ -93,13 +95,10 @@ hone/
 ├── docker/
 │   ├── Dockerfile.harness             # harness + deps (no BPF — for controller + agents)
 │   ├── Dockerfile.bpf                 # BPF execution env (ubuntu + clang + CAP_BPF)
-│   ├── Dockerfile.solr                # Solr with custom schema
-│   └── docker-compose.yml             # full stack: harness + solr + bpf runner
+│   └── docker-compose.yml             # harness + bpf runner (never built; the index needs no service)
 │
 ├── config/
-│   ├── harness.yaml                   # default configuration
-│   └── solr/
-│       └── managed-schema.xml         # Solr schema with vector field
+│   └── harness.yaml                   # default configuration
 │
 ├── tests/
 │   ├── test_classifier.py
@@ -113,8 +112,7 @@ hone/
 │           └── simple_firewall.fw
 │
 └── scripts/
-    ├── setup_solr.sh                  # initialize Solr core with schema
-    ├── reindex_knowledge_base.sh      # full reindex from git
+    ├── reindex_knowledge_base.sh      # full reindex (now: `hone index --full`)
     └── install_hooks.sh               # install git hooks in knowledge base repo
 ```
 
@@ -141,7 +139,7 @@ f-knowledge-base/
 ├── meta/
 │   └── (agent self-critique output, scheduler tuning)
 └── hooks/
-    └── post-commit                    # triggers Solr reindex
+    └── post-commit                    # optional: `hone index` (every hunt syncs anyway)
 ```
 
 ## Dependencies
@@ -156,8 +154,9 @@ dependencies = [
   "anthropic",               # Claude API for agent pods
   "pyyaml",                  # .pkt and config parsing
   "scapy",                   # packet construction for hypothesis testing
-  "pysolr",                  # Solr client
-  "sentence-transformers",   # embedding computation for vector search
+  # optional extras, see pyproject.toml:
+  #   index    = muninn-vectordb   (embedded search engine)
+  #   semantic = index + fastembed (local embedding model)
   "rich",                    # terminal output
   "click",                   # CLI framework
   "watchdog",                # filesystem watching for .fw changes
@@ -203,16 +202,13 @@ bpf:
   # For docker mode:
   # image: hone-bpf:latest
 
-# Solr
-solr:
-  url: http://localhost:8983/solr/hone
-  core: hone
-
-# Embeddings
-embeddings:
-  model: all-MiniLM-L6-v2              # sentence-transformer model
-  # or: provider: anthropic             # use Claude embeddings API
-  cache_dir: .cache/embeddings
+# Knowledge index (as built: environment variables, not this file)
+#   HONE_KB_BACKEND     auto | muninn | bm25
+#   HONE_KB_INDEX_DIR   default ~/.local/state/hone/kb-index/<kb>-<hash>
+#   HONE_KB_EMBEDDINGS  off = keyword ranking only
+#   HONE_EMBED_CACHE    default ~/.cache/hone/embeddings
+# Embedding model: BAAI/bge-small-en-v1.5 (384 dimensions), pinned by
+# revision in harness/kb/embed.py, run locally through fastembed.
 
 # Agent configuration
 agents:
@@ -263,14 +259,14 @@ hone regress [--corpus path/to/corpus/]
   # Run the full regression corpus — no discovery, just verification
   # CI target
 
-hone index [--full] [--path ../f-knowledge-base]
-  # (Re)index the knowledge base into Solr
-  # --full: delete and rebuild from scratch
-  # Default: incremental, only changed files
+hone index --kb ../f-knowledge-base [--full] [--index-dir DIR] [--no-embeddings]
+  # Build or update the knowledge index (muninn)
+  # --full: drop the collection and rebuild from scratch
+  # Default: incremental, only files whose content hash changed
 
 hone report [--format console|json|markdown] [--since 7d]
   # Summary of findings, coverage, cost
-  # Reads from knowledge base + Solr
+  # Reads from the knowledge base
 
 hone abstract [--min-findings 5]
   # Run the pattern abstraction pass
@@ -292,9 +288,9 @@ class AgentPod:
     source = target_fw.read_text()
     compiled_c = self.fwl_compile(target_fw)  # .bpf.c output
 
-    # 2. Retrieve context from knowledge base via Solr
+    # 2. Retrieve context from the knowledge index
     features = self.extract_features(source)  # protocols, builtins, patterns
-    context = self.solr.query(
+    context = self.index.relevant(
       protocols=features.protocols,
       builtins=features.builtins,
       exclude_status=["false-positive", "duplicate"],
@@ -354,49 +350,52 @@ class AgentPod:
       self.round_hypotheses.append(hypothesis)
 ```
 
-## Solr Setup
+## The Knowledge Index
 
-Solr runs as a Docker container or local install. One core, custom schema:
+The first design put a search server here: a container, a core, a managed schema. It was built, it was never running when a hunt needed it, and it has been removed. The index is now in-process, in two layers (`harness/kb/`):
 
-```xml
-<!-- config/solr/managed-schema.xml (key fields) -->
-<field name="id" type="string" indexed="true" stored="true" required="true"/>
-<field name="type" type="string" indexed="true" stored="true"/>        <!-- finding|miss|pattern -->
-<field name="protocol" type="strings" indexed="true" stored="true"/>   <!-- [tcp, udp, wg, ...] -->
-<field name="builtins" type="strings" indexed="true" stored="true"/>   <!-- [rate_limit, geoip, ...] -->
-<field name="severity" type="string" indexed="true" stored="true"/>    <!-- low|medium|high|critical -->
-<field name="layer" type="string" indexed="true" stored="true"/>       <!-- user_rule|compiler|builtin -->
-<field name="pattern_tags" type="strings" indexed="true" stored="true"/>
-<field name="status" type="string" indexed="true" stored="true"/>      <!-- open|fixed|false-positive -->
-<field name="summary" type="text_general" indexed="true" stored="true"/>
-<field name="body" type="text_general" indexed="true" stored="true"/>
-<field name="embedding" type="knn_vector" indexed="true" stored="true"
-       vectorDimension="384" vectorEncoding="FLOAT32" similarityFunction="cosine"/>
-<field name="created" type="pdate" indexed="true" stored="true"/>
-<field name="source_file" type="string" indexed="true" stored="true"/> <!-- which .fw file -->
-```
+1. **In-memory BM25** over the parsed markdown. No dependency, rebuilt at every start. This is the floor.
+2. **[muninn](https://github.com/KRuskowski/muninn)**, an embedded vector database and full-text engine, when its package is installed. No server: a directory of files, by default `~/.local/state/hone/kb-index/<kb>-<hash>`, outside the knowledge-base repository.
 
-The `embedding` field uses Solr's built-in dense vector support (available since Solr 9.x). Dimension 384 matches `all-MiniLM-L6-v2`; adjust if using a different model.
+One muninn collection holds the knowledge base:
+
+| Field | Kind | Notes |
+|---|---|---|
+| id | string | the document's path inside the kb (unique; the frontmatter `id` need not be) |
+| `title`, `summary`, `body` | text, `english` analyzer | `body` is the whole searchable text: muninn scores a document's best field, not the sum |
+| `type` | keyword | finding, miss, pattern, theory, triage |
+| `severity`, `layer`, `status`, `source_file` | keyword | |
+| `protocol`, `builtins`, `pattern_tags` | keyword, list-valued | a list matches when any element matches |
+| `created` | integer | epoch seconds; muninn has no date type |
+| vector | 384 × float32, cosine, exact | only in the collection built with the embedding model |
+| `doc_id`, `content_hash` | payload, not filterable | the frontmatter id; the hash that makes indexing incremental |
+
+A muninn schema is fixed when the collection is created, and a collection with a vector field requires a vector on every document. So the collection name carries a schema version and the embedding model (`kb_v1_baai_bge_small_en_v1_5_<revision>_384`), and a text-only collection (`kb_v1_text`) exists beside it for processes that have no model. Changing the schema means bumping `SCHEMA_VERSION` in `harness/kb/muninn_index.py`; the old collections are dropped at the next write and the new one is built from the markdown.
+
+Dimension 384 is `BAAI/bge-small-en-v1.5`, run locally through `fastembed` (ONNX, CPU) and pinned by revision.
 
 ## Indexing Pipeline
 
 ```
 knowledge base git repo
      │
-     │  post-commit hook (or hone index --incremental)
+     │  every hunt, every `hone kb search`, or `hone index`
      │
      ▼
-  Parse changed .md files
+  Parse every .md file, hash its bytes
      │
-     ├─ Extract front-matter fields (type, protocol, severity, etc.)
-     ├─ Extract body text
-     ├─ Compute embedding: sentence_transformer.encode(summary + body[:500])
+     ├─ Compare hashes with the collection (one read-only scan)
+     ├─ Nothing changed? Done, nothing is written.
+     ├─ Embed the changed documents: title + summary + body
      │
      ▼
-  Solr atomic update
+  One atomic muninn write, then a flush
      │
-     └─ upsert document by id
+     ├─ upsert changed documents by id
+     └─ delete documents whose file is gone
 ```
+
+There is no hook to install and nothing to keep running: whoever opens the index brings it in step first. The markdown is the source of truth; the index directory can be deleted at any time.
 
 Front-matter format in knowledge base markdown files:
 
@@ -420,7 +419,7 @@ created: 2026-04-18
 wg_valid_size accepts type-1 packets of 148 bytes even when...
 ```
 
-The front-matter is YAML between `---` markers (standard Jekyll/Hugo convention). The indexer parses it, extracts the fields, computes the embedding from the title + summary section, and sends the whole thing to Solr.
+The front-matter is YAML between `---` markers (standard Jekyll/Hugo convention). The indexer parses it, extracts the fields, computes the embedding from the title, the summary section and the body, and writes the document to the muninn collection.
 
 ## Startup Path
 
@@ -428,8 +427,7 @@ The front-matter is YAML between `---` markers (standard Jekyll/Hugo convention)
 
 - Create both repos (`hone`, `f-knowledge-base`)
 - Set up pyproject.toml with dependencies
-- Docker compose: Solr container with custom schema
-- `hone index` command: parse knowledge base markdown → Solr
+- `hone index` command: parse knowledge base markdown → knowledge index
 - Seed `f-knowledge-base/corpus/` from fwl's existing 62 test cases
 - Verify: index round-trips (write markdown → index → query → get it back)
 
@@ -452,7 +450,7 @@ The front-matter is YAML between `---` markers (standard Jekyll/Hugo convention)
 ### Week 4: LLM Agent Pod
 
 - `hone hunt` with one pod
-- Hypothesis generation prompt with Solr context injection
+- Hypothesis generation prompt with context from the knowledge index
 - Packet craft prompt → `.pkt` file
 - Oracle execution → classification → finding or miss
 - End-to-end: one hypothesis, tested, classified, written to knowledge base
@@ -481,7 +479,7 @@ They share:
 They differ in:
 - Scope: `fwl_test_agent` tests the language; `hone` tests everything
 - Lifecycle: `fwl_test_agent` runs when you're developing; `hone` runs 24/7
-- Knowledge: `fwl_test_agent` is stateless; `hone` accumulates institutional knowledge via Solr
+- Knowledge: `fwl_test_agent` is stateless; `hone` accumulates institutional knowledge in the knowledge base
 - Human in the loop: `fwl_test_agent` generates tests you review; `hone` triages autonomously and escalates findings
 
 The corpus generated by `fwl_test_agent` can be seeded into `f-knowledge-base/corpus/` as the initial regression baseline. The harness benefits from those tests; they become the floor.
@@ -490,8 +488,8 @@ The corpus generated by `fwl_test_agent` can be seeded into `f-knowledge-base/co
 
 | Component | Monthly cost | Notes |
 |---|---|---|
-| Solr | $0 | Runs on your dev VM |
-| Sentence-transformer | $0 | Local model, CPU inference |
+| Knowledge index (muninn) | $0 | In-process, a directory of files |
+| Embedding model | $0 | Local model, CPU inference |
 | Claude API (fuzz) | $0 | Deterministic strategies, no LLM |
 | Claude API (hunt) | $50-150 | 4 pods × ~100 calls/day × $0.01-0.03/call |
 | BPF VM | $0 | Already running (fwl-test VM) |

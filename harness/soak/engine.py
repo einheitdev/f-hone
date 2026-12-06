@@ -1467,7 +1467,6 @@ def _step_hunt(cfg: SoakConfig) -> StepResult:
       fwl_repo_root=cfg.fwl_repo,
       max_turns=cfg.hunt_turns,
       model=cfg.model,
-      solr_url=None,
       focus=focus,
       # The same HOME the preflight probed. Passing it explicitly
       # rather than mutating this process's environment: the driver
