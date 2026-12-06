@@ -181,7 +181,16 @@ def test_hone_index_may_fetch_and_a_failed_fetch_is_not_fatal(
   assert embedder is None
   assert "could not fetch" in why and "no route to host" in why
   assert "\n" not in why
-  assert hub.calls[0]["local_files_only"] is False
+  # The cache is asked first; only then the network.
+  assert [c["local_files_only"] for c in hub.calls] == [True, False]
+
+
+def test_a_cached_model_costs_hone_index_no_network(monkeypatch, tmp_path):
+  hub = _Hub(str(tmp_path / "snap"))
+  _fake_extra(monkeypatch, hub, lambda *_a, **_k: object())
+  embedder, why = embed.load_embedder(download=True, cache=tmp_path)
+  assert embedder is not None and why == ""
+  assert [c["local_files_only"] for c in hub.calls] == [True]
 
 
 def test_a_model_that_will_not_load_is_not_fatal(monkeypatch, tmp_path):

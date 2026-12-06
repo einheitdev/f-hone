@@ -118,17 +118,23 @@ def load_embedder(
       "`pip install '.[semantic]'` adds it"
     )
   where = cache or cache_dir()
-  try:
-    snapshot = snapshot_download(
-      MODEL_REPO, revision=MODEL_REVISION, cache_dir=str(where),
-      local_files_only=not download,
-    )
-  except Exception as exc:  # noqa: BLE001 - never fail a hunt on a model
-    if download:
-      return None, (
-        f"could not fetch {MODEL_NAME} ({type(exc).__name__}: "
-        f"{_first_line(exc)})"
+  snapshot = None
+  # The cache first, always: a model that is already there must not
+  # cost `hone index` a round trip to the hub, or need the hub at all.
+  for offline in (True, False) if download else (True,):
+    try:
+      snapshot = snapshot_download(
+        MODEL_REPO, revision=MODEL_REVISION, cache_dir=str(where),
+        local_files_only=offline,
       )
+      break
+    except Exception as exc:  # noqa: BLE001 - never fail a hunt on a model
+      if not offline:
+        return None, (
+          f"could not fetch {MODEL_NAME} ({type(exc).__name__}: "
+          f"{_first_line(exc)})"
+        )
+  if snapshot is None:
     return None, (
       f"{MODEL_NAME} is not in {where}; `hone index` fetches it once"
     )
