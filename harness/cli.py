@@ -4,8 +4,8 @@ Subcommands per docs/HONE_REPO_DESIGN.md:
 
   hone regress   Run a .pkt corpus against fwl, report verdict (working)
   hone fuzz      Deterministic discovery strategies (deferred)
-  hone hunt      LLM agent pods + Solr context (deferred)
-  hone index     (Re)index the knowledge base into Solr (deferred)
+  hone hunt      LLM agent with a searchable knowledge base (working)
+  hone index     Build or rebuild the knowledge index (working)
   hone report    Summary of findings/coverage/cost (deferred)
   hone abstract  Pattern abstraction pass (deferred)
   hone critique  Self-critique pass on a completed round (deferred)
@@ -23,11 +23,12 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape
 
 from . import __version__
 from .oracles.bpf_runner import run_corpus
 from .oracles.fwl_subprocess import FwlNotFound, resolve_fwl_bin
-from .kb import STATUSES, KnowledgeIndex
+from .kb import BACKENDS, STATUSES, KnowledgeIndex, open_index
 from .reporting.console import format_corpus_results
 from .selftest import CATALOGUE, by_id, run_selftest
 from .selftest import coverage as selftest_coverage
@@ -116,6 +117,18 @@ def _not_yet(name: str) -> None:
   )
   sys.exit(2)
 
+
+_BACKEND_HELP = (
+  "Knowledge index: `muninn` (embedded engine; hybrid search when the "
+  "embedding model is installed), `bm25` (in memory, pure Python) or "
+  "`auto` (muninn if importable, else bm25). Defaults to "
+  "$HONE_KB_BACKEND, then auto."
+)
+_INDEX_DIR_HELP = (
+  "Directory for the muninn index. Defaults to $HONE_KB_INDEX_DIR, "
+  "then ~/.local/state/hone/kb-index/<kb>-<hash>. Derived data: safe "
+  "to delete, rebuilt from the markdown."
+)
 
 @click.group()
 @click.version_option(__version__, prog_name="hone")
@@ -346,11 +359,12 @@ def fuzz(
   help="Claude model to use for the agent.",
 )
 @click.option(
-  "--solr-url", default="http://localhost:8983/solr/hone",
-  help=(
-    "Solr URL for retrieval-augmented hunting. Pass empty string "
-    "to disable retrieval."
-  ),
+  "--kb-backend", type=click.Choice(list(BACKENDS)), default=None,
+  help=_BACKEND_HELP,
+)
+@click.option(
+  "--index-dir", type=click.Path(path_type=Path), default=None,
+  help=_INDEX_DIR_HELP,
 )
 @click.option(
   "--focus", default=None,
@@ -380,7 +394,8 @@ def fuzz(
 )
 def hunt(
   kb: Path, target: Path | None, fwl_repo: Path | None,
-  max_turns: int, model: str, solr_url: str, focus: str | None,
+  max_turns: int, model: str, kb_backend: str | None,
+  index_dir: Path | None, focus: str | None,
   claude_home: str | None, verify_on: str | None,
 ) -> None:
   """Agentic bug hunt — Claude reads source, hypothesizes, tests, iterates.
@@ -417,9 +432,10 @@ def hunt(
     fwl_repo_root=fwl_repo,
     max_turns=max_turns,
     model=model,
-    solr_url=solr_url or None,
     focus=focus,
     claude_home=home,
+    kb_backend=kb_backend,
+    index_dir=index_dir,
   ))
   _console.print(
     f"\n[bold]hunt complete[/bold]  turns={result.turns}  "
@@ -511,40 +527,56 @@ def _report_gate(recon) -> None:
   help="Knowledge base root to index.",
 )
 @click.option(
-  "--solr-url", default="http://localhost:8983/solr/hone",
-  help="Solr core URL (default: localhost docker compose).",
+  "--index-dir", type=click.Path(path_type=Path), default=None,
+  help=_INDEX_DIR_HELP,
 )
 @click.option(
   "--full", is_flag=True,
-  help="Wipe the core before re-indexing (otherwise upsert).",
+  help="Drop the collection and index every document again "
+       "(otherwise only what changed).",
 )
-def index(kb: Path, solr_url: str, full: bool) -> None:
-  """(Re)index the knowledge base into Solr.
+@click.option(
+  "--no-embeddings", is_flag=True,
+  help="Keyword ranking only: do not load or fetch the embedding model.",
+)
+def index(
+  kb: Path, index_dir: Path | None, full: bool, no_embeddings: bool,
+) -> None:
+  """Build or update the knowledge index (muninn) from the markdown.
 
-  Walks <kb>/{findings,misses,patterns}/*.md, parses each via the
-  knowledge.reader module, and upserts a Solr document per file.
-  Idempotent — re-running with no changes is a no-op.
+  Walks <kb>/{findings,misses,patterns,theories,triage}/*.md and
+  brings the muninn collection in step: changed documents (by content
+  hash) are written again, removed ones deleted. Running it is never
+  required — every hunt and every `hone kb search` does the same
+  incremental step when it starts — but this is the one command that
+  may FETCH the embedding model (once, about 65 MB, cached), and
+  `--full` is how to rebuild from nothing.
+
+  Exits 1 when muninn is not installed or the index could not be
+  written; searches still work then, in memory.
   """
-  from .retrieval.indexer import reindex
-  from .retrieval.solr_client import SolrClient, SolrError
+  from .kb.factory import default_index_dir
 
-  client = SolrClient(base_url=solr_url)
-  if not client.ping():
+  where = index_dir or default_index_dir(kb)
+  idx = open_index(
+    kb, backend="muninn", index_dir=where, full=full,
+    download=True, embeddings=not no_embeddings,
+    log=lambda msg: _console.print(f"[yellow]{escape(msg)}[/yellow]"),
+  )
+  stats = getattr(idx, "last_sync", None)
+  if stats is None:
     _console.print(
-      f"[red]Solr not reachable at {solr_url}.[/red] "
-      f"Is the docker compose stack up? "
-      f"`docker compose -f docker/docker-compose.yml up -d`"
+      "[red]the muninn index was not built[/red] — searches use the "
+      "in-memory BM25 index. `pip install '.\\[semantic]'` installs "
+      "muninn and the embedding model runtime."
     )
     sys.exit(1)
-  try:
-    counts = reindex(kb, client, full=full)
-  except SolrError as exc:
-    _console.print(f"[red]indexing failed: {exc}[/red]")
-    sys.exit(1)
   _console.print(
-    f"indexed: findings={counts['findings']}  "
-    f"misses={counts['misses']}  patterns={counts['patterns']}  "
-    f"total={counts['total']}"
+    f"indexed: {stats.total} documents  added={stats.added}  "
+    f"updated={stats.updated}  removed={stats.removed}  "
+    f"embedded={stats.embedded}  in {stats.seconds:.2f}s\n"
+    f"backend: {idx.backend}  collection: {stats.collection}\n"
+    f"index:   {where}"
   )
 
 
@@ -913,23 +945,105 @@ def kb_group() -> None:
 )
 @click.option("--status", default=None, help="Frontmatter status filter.")
 @click.option("--limit", default=10, show_default=True)
+@click.option(
+  "--backend", type=click.Choice(list(BACKENDS)), default=None,
+  help=_BACKEND_HELP,
+)
+@click.option(
+  "--index-dir", type=click.Path(path_type=Path), default=None,
+  help=_INDEX_DIR_HELP,
+)
 def kb_search(
   query: tuple[str, ...], kb: Path, kind: str | None,
-  status: str | None, limit: int,
+  status: str | None, limit: int, backend: str | None,
+  index_dir: Path | None,
 ) -> None:
-  """Rank knowledge-base documents against QUERY."""
-  index = KnowledgeIndex.load(kb)
+  """Rank knowledge-base documents against QUERY.
+
+  Scores are comparable within one result list only: BM25 scores for
+  the keyword backends, a rank-fusion score for hybrid search.
+  """
+  index = open_index(kb, backend=backend, index_dir=index_dir)
   hits = index.search(" ".join(query), limit=limit, kind=kind, status=status)
   if not hits:
-    _console.print("[yellow]no matching documents[/yellow]")
+    _console.print(
+      f"[yellow]no matching documents[/yellow] ({index.backend})"
+    )
     return
+  _console.print(f"[dim]{index.backend}[/dim]")
   for hit in hits:
     doc = hit.doc
     tag = f" [{doc.status}]" if doc.status else ""
     _console.print(
-      f"[bold]{hit.score:5.2f}[/bold] [cyan]{doc.kind}[/cyan]{tag} "
+      f"[bold]{hit.score:6.3f}[/bold] [cyan]{doc.kind}[/cyan]{tag} "
       f"{doc.doc_id}\n      {doc.rel_path}\n      {doc.excerpt(240)}\n"
     )
+
+
+@kb_group.command("clusters")
+@click.option(
+  "--kb", type=click.Path(exists=True, path_type=Path),
+  default=Path("../f-knowlege-base"), show_default=True,
+)
+@click.option(
+  "--days", type=int, default=30, show_default=True,
+  help="Findings created in the last N days; 0 looks at all of them.",
+)
+@click.option(
+  "--threshold", type=float, default=None,
+  help="Mean cosine distance below which the findings are one cluster. "
+       "Default: 0.75 of the mean distance of all findings.",
+)
+@click.option(
+  "--index-dir", type=click.Path(path_type=Path), default=None,
+  help=_INDEX_DIR_HELP,
+)
+def kb_clusters(
+  kb: Path, days: int, threshold: float | None, index_dir: Path | None,
+) -> None:
+  """Are recent findings all the same kind? (loop 6, measurement only)
+
+  Reads the embeddings the knowledge index stores and reports how
+  close the findings sit to their centroid. Needs the muninn index
+  and the embedding model; says so when they are missing.
+  """
+  from .clustering import detect_cluster
+
+  index = open_index(kb, index_dir=index_dir)
+  report = detect_cluster(
+    index, window_days=days or None, threshold=threshold,
+  )
+  window = f"last {days} days" if days else "all time"
+  if report.skipped:
+    _console.print(
+      f"[yellow]no measurement[/yellow] ({window}): "
+      f"{escape(report.skipped)}"
+    )
+    return
+  if report.local_optimum:
+    verdict = "[red bold]one cluster[/red bold] — the hunt is circling"
+  elif report.threshold > 0:
+    verdict = "[green]spread out[/green]"
+  else:
+    verdict = "no verdict: nothing to compare with"
+  basis = (
+    f"threshold {report.threshold:.3f}"
+    + (f", all findings {report.baseline:.3f}" if report.baseline else "")
+  )
+  _console.print(
+    f"{report.count} findings ({window}): mean distance to centroid "
+    f"{report.mean_distance:.3f} ({basis}) — {verdict}"
+  )
+  if report.dominant_tags:
+    _console.print("dominant tags: " + ", ".join(
+      f"{tag} ({n})" for tag, n in report.dominant_tags
+    ))
+  _console.print("nearest the centroid:")
+  for doc_id in report.dominant:
+    _console.print(f"  {doc_id}")
+  _console.print("farthest from it:")
+  for doc_id in report.outliers:
+    _console.print(f"  {doc_id}")
 
 
 @kb_group.command("theories")

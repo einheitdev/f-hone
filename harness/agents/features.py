@@ -1,9 +1,9 @@
 """Extract structural features from a target .fw program.
 
-Used by `hone hunt` to query Solr for prior findings/misses keyed
-on the same protocols and built-ins. Stays purely textual — no Lark
-dependency on hone — because the agent cares about what the rule
-mentions, not the parsed AST.
+Used by `hone hunt` to ask the knowledge index for prior
+findings/misses keyed on the same protocols and built-ins. Stays
+purely textual — no Lark dependency on hone — because the agent cares
+about what the rule mentions, not the parsed AST.
 """
 from __future__ import annotations
 import re

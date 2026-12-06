@@ -1,6 +1,6 @@
 """In-process MCP server exposing the knowledge base to the hunt agent.
 
-Before this, prior knowledge reached the agent one way: a Solr query fired
+Before this, prior knowledge reached the agent one way: a query fired
 once, before the hunt started, its results pasted into the system prompt. The
 agent could not search again. If a hypothesis formed on turn 40 needed to
 know whether it had been tried before, there was no way to ask.
@@ -11,8 +11,10 @@ its own theories as it goes — so the next hunt inherits the reasoning rather
 than the conclusions alone.
 
 Runs in-process (no subprocess, no IPC): tools close over a KnowledgeIndex
-built at hunt start. Tool names reach the model namespaced by the server key
-the hunt registers this under — see `pod.py` for the allowed_tools wiring.
+opened at hunt start (`factory.open_index`: muninn when it is installed,
+in-memory BM25 otherwise; the tools do not know which). Tool names reach
+the model namespaced by the server key the hunt registers this under —
+see `pod.py` for the allowed_tools wiring.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ from typing import Any
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+from .factory import open_index
 from .index import KnowledgeIndex
 from .theories import (
   STATUSES, TheoryConflict, TheoryDraft, TheoryLedger, content_hash,
@@ -61,7 +64,22 @@ def _text(body: str) -> dict[str, Any]:
   return {"content": [{"type": "text", "text": body}]}
 
 
-def build_server(kb_root: Path, *, ledger: TheoryLedger | None = None):
+_SEARCH_KEYWORD = (
+  "Search the knowledge base (findings, misses, patterns, theories) by "
+  "keyword. "
+)
+_SEARCH_SEMANTIC = (
+  "Search the knowledge base (findings, misses, patterns, theories) by "
+  "keyword or by meaning: name the identifiers you care about, or "
+  "describe the behaviour in plain words — a document that says the "
+  "same thing differently is still found. "
+)
+
+
+def build_server(
+  kb_root: Path, *, ledger: TheoryLedger | None = None,
+  index: KnowledgeIndex | None = None,
+):
   """Create the kb MCP server bound to one knowledge base.
 
   Args:
@@ -71,20 +89,23 @@ def build_server(kb_root: Path, *, ledger: TheoryLedger | None = None):
       calls instead of documents against calls, and so a conflict
       caused by this hunt's own earlier write can be told apart from
       one caused by another hunt.
+    index: The knowledge index to serve. The hunt passes the one it
+      briefed the agent from; without one it is opened here.
 
   Returns:
     An McpSdkServerConfig ready to pass in `ClaudeAgentOptions.mcp_servers`.
   """
   # Built once per hunt: the index is a few hundred short documents, and a
   # stable snapshot keeps results consistent across a single investigation.
-  # Theories the agent writes mid-hunt are appended to the live index below
+  # Theories the agent writes mid-hunt are added to the live index below
   # so it can immediately find what it just recorded.
-  index = KnowledgeIndex.load(kb_root)
+  if index is None:
+    index = open_index(kb_root)
 
   @tool(
     "search",
-    "Search the knowledge base (findings, misses, patterns, theories) by "
-    "keyword. Use this BEFORE forming a hypothesis to check whether it has "
+    (_SEARCH_SEMANTIC if index.semantic else _SEARCH_KEYWORD)
+    + "Use this BEFORE forming a hypothesis to check whether it has "
     "already been investigated, and whenever you want prior work on a "
     "surface. Optional kind: finding|miss|pattern|theory. Optional status: "
     "e.g. open, fixed, confirmed, refuted.",
@@ -423,7 +444,7 @@ def apply_record_theory(
     from .index import _parse  # noqa: PLC0415 - local, not a public export
     fresh = _parse(path, "theory")
     if fresh is not None:
-      index.docs = [d for d in index.docs if d.path != path] + [fresh]
+      index.add(fresh)
 
   doc_id = f"theory/{path.stem}"
   # Read the document BACK and hash what is on disk. The digest handed

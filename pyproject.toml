@@ -29,10 +29,6 @@ dependencies = [
 fuzz = [
   "scapy>=2.5",
 ]
-retrieval = [
-  "pysolr>=3.9",
-  "sentence-transformers>=2.5",
-]
 # The knowledge index on muninn (https://github.com/KRuskowski/muninn),
 # an embedded search engine: no server, a directory of files. Optional
 # because its wheels cover Linux and Windows only; without it the kb

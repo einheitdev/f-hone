@@ -37,7 +37,6 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .features import extract_from_path
 
 try:
   from claude_agent_sdk import (
@@ -254,11 +253,13 @@ class HuntResult:
 
 
 def _format_context(prior_items: list[dict]) -> str:
-  """Render Solr-pulled prior findings/misses/patterns as agent context.
+  """Render prior findings/misses/patterns as agent context.
 
-  Format keeps each item compact — id, type, summary, severity,
-  pattern_tags. Body is omitted; the agent can Read the file directly
-  if it wants more.
+  The items come from the knowledge index (`kb.context.prior_items`):
+  first the documents closest to the target by text, then the newest
+  ones for its protocols and built-ins. Format keeps each item compact
+  — id, type, summary, severity, pattern_tags. Body is omitted; the
+  agent can read the document through the kb tools if it wants more.
   """
   if not prior_items:
     return (
@@ -268,7 +269,9 @@ def _format_context(prior_items: list[dict]) -> str:
   lines = [
     "Prior findings/misses/patterns relevant to this target. Use as "
     "context — don't re-test hypotheses already in the misses list, "
-    "and look for recurrences of patterns already documented:\n"
+    "and look for recurrences of patterns already documented. Items "
+    "marked `closest` were ranked by similarity to the target; the "
+    "rest share its protocols/built-ins, newest first:\n"
   ]
   for item in prior_items:
     item_id = item.get("id", "?")
@@ -277,6 +280,8 @@ def _format_context(prior_items: list[dict]) -> str:
     severity = item.get("severity", "")
     tags = item.get("pattern_tags", []) or []
     line = f"- [{item_type}] {item_id}"
+    if item.get("why") == "closest":
+      line += "  (closest)"
     if severity:
       line += f"  severity={severity}"
     if tags:
@@ -408,10 +413,11 @@ async def hunt(
   model: str = _DEFAULT_MODEL,
   max_turns: int = 80,
   fwl_repo_root: Path | None = None,
-  solr_url: str | None = None,
   context_rows: int = 20,
   focus: str | None = None,
   claude_home: str | None = None,
+  kb_backend: str | None = None,
+  index_dir: Path | None = None,
 ) -> HuntResult:
   """Run one hunt session, streaming Claude's turns to stdout.
 
@@ -431,9 +437,12 @@ async def hunt(
     None, the agent picks targets from the FWL repo's examples.
   `fwl_repo_root` lets the agent discover the FWL source layout
     (defaults to ../f relative to kb_root).
-  `solr_url` enables retrieval-augmented hunt: queries Solr for prior
-    findings/misses keyed on the target's protocols + builtins and
-    injects them into the system prompt as context. Skip when None.
+  `context_rows` caps the prior findings/misses/patterns injected
+    into the system prompt. They come from the knowledge index, keyed
+    on the target's text, protocols and built-ins (or on the focus
+    when there is no target file).
+  `kb_backend` and `index_dir` choose the knowledge index; see
+    `kb.factory.open_index`. None takes the environment's choice.
   """
   kb_root = kb_root.resolve()
   cwd = (
@@ -447,25 +456,27 @@ async def hunt(
   (kb_root / "findings").mkdir(parents=True, exist_ok=True)
   (kb_root / "misses").mkdir(parents=True, exist_ok=True)
 
-  # Pull prior knowledge from Solr (if configured) keyed on the
-  # target's surface features. Agents that see "we already tried X
-  # and it was safe" don't waste turns re-proposing X.
+  # One knowledge index for the whole hunt: it briefs the agent now
+  # and answers its kb tools later, so both see the same snapshot.
+  # Opening it never raises on account of the index itself — without
+  # muninn, or with its directory locked or unwritable, it is the
+  # in-memory BM25 index and says so in one line.
+  from ..kb.context import prior_items as _prior_items
+  from ..kb.factory import open_index
+  index = open_index(kb_root, backend=kb_backend, index_dir=index_dir)
+  print(
+    f"[hunt] knowledge index: {index.backend}, {len(index.docs)} documents"
+  )
+
+  # Prior knowledge keyed on the target's surface. Agents that see "we
+  # already tried X and it was safe" don't waste turns re-proposing X.
   prior_items: list[dict] = []
-  if solr_url and target is not None and target.is_file():
-    try:
-      from ..retrieval.indexer import query_relevant
-      from ..retrieval.solr_client import SolrClient
-      feats = extract_from_path(target)
-      client = SolrClient(base_url=solr_url)
-      if client.ping():
-        prior_items = query_relevant(
-          client,
-          protocols=list(feats.protocols),
-          builtins=list(feats.builtins),
-          rows=context_rows,
-        )
-    except Exception as exc:  # noqa: BLE001 — retrieval is best-effort
-      print(f"[warn] Solr retrieval failed, hunting blind: {exc}")
+  try:
+    prior_items = _prior_items(
+      index, target, focus=focus, rows=context_rows,
+    )
+  except Exception as exc:  # noqa: BLE001 — the briefing is best-effort
+    print(f"[warn] prior-knowledge lookup failed, hunting blind: {exc}")
 
   full_system = build_system_prompt(focus, prior_items)
 
@@ -478,9 +489,9 @@ async def hunt(
   stderr_log_path.parent.mkdir(parents=True, exist_ok=True)
   stderr_log = open(stderr_log_path, "w", encoding="utf-8")
 
-  # In-process MCP server over the knowledge base. Retrieval used to be a
-  # single Solr query fired before the hunt and pasted into the prompt — the
-  # agent could not ask a second question. These tools let it search, read,
+  # In-process MCP server over the knowledge base. The briefing above is
+  # one question asked before the hunt; with only that, the agent could
+  # not ask a second one. These tools let it search, read,
   # and record theories at any point in the investigation, which is what
   # makes successive hunts compound instead of restarting.
   from ..kb.server import SERVER_NAME, build_server, tool_names
@@ -490,7 +501,7 @@ async def hunt(
   # lets the writer tell a conflict caused by this hunt's own earlier
   # write (retry it) from one caused by another hunt (refuse it).
   ledger = TheoryLedger()
-  kb_server = build_server(kb_root, ledger=ledger)
+  kb_server = build_server(kb_root, ledger=ledger, index=index)
   options = ClaudeAgentOptions(
     system_prompt=full_system,
     model=model,
