@@ -150,3 +150,89 @@ def test_theory_rejects_unknown_status(tmp_path) -> None:
     write_theory(
       tmp_path, TheoryDraft(title="T", hypothesis="H", status="maybe")
     )
+
+
+# --- structured frontmatter, and documents added mid-hunt -------------
+
+def test_frontmatter_is_kept_as_structure(tmp_path) -> None:
+  """What a backend filters on, parsed once, tolerant of both shapes."""
+  d = tmp_path / "findings"
+  d.mkdir(parents=True)
+  (d / "2026-05-01-x.md").write_text(
+    "---\nid: finding/x\nseverity: high\nlayer: [emitter, runner]\n"
+    "protocol: tcp\nbuiltins: [rate_limit, count]\n"
+    "pattern_tags: [a, b]\ncreated: 2026-05-01\n"
+    "source_file: corpus/x.pkt\n---\n# x\n\n## Summary\n\nFirst\nline.\n\n"
+    "Second paragraph.\n\n## Fix\n\nNo.\n",
+    encoding="utf-8",
+  )
+  doc = KnowledgeIndex.load(tmp_path).docs[0]
+  assert doc.severity == "high"
+  assert doc.layers == ("emitter", "runner")
+  assert doc.protocols == ("tcp",)
+  assert doc.builtins == ("rate_limit", "count")
+  assert doc.pattern_tags == ("a", "b")
+  assert doc.source_file == "corpus/x.pkt"
+  assert doc.summary == "First line."
+  # 2026-05-01T00:00:00Z
+  assert doc.created == 1777593600
+  assert len(doc.content_hash) == 64
+
+
+@pytest.mark.parametrize("created,name,expected", [
+  ("'2026-05-01'", "x.md", 1777593600),
+  ("2026-05-01T10:00:00", "x.md", 1777629600),
+  ("", "2026-05-01-dated-by-name.md", 1777593600),
+  ("soon", "x.md", 0),
+  ("2026-13-45", "x.md", 0),
+])
+def test_created_survives_what_agents_write(
+  tmp_path, created, name, expected
+) -> None:
+  d = tmp_path / "findings"
+  d.mkdir(parents=True)
+  (d / name).write_text(
+    f"---\nid: finding/x\ncreated: {created}\n---\nbody\n", encoding="utf-8"
+  )
+  assert KnowledgeIndex.load(tmp_path).docs[0].created == expected
+
+
+def test_the_content_hash_follows_the_file(kb) -> None:
+  before = {d.doc_id: d.content_hash for d in KnowledgeIndex.load(kb).docs}
+  path = kb / "findings" / "b.md"
+  path.write_text(path.read_text() + "\nMore.\n", encoding="utf-8")
+  after = {d.doc_id: d.content_hash for d in KnowledgeIndex.load(kb).docs}
+  assert after["finding/a"] == before["finding/a"]
+  assert after["finding/b"] != before["finding/b"]
+
+
+def test_an_added_document_is_found_by_a_word_only_it_contains(kb) -> None:
+  """Frequencies taken once at load scored such a word as absent
+  everywhere, so a theory recorded mid-hunt could not be found by the
+  very term that made it distinctive."""
+  index = KnowledgeIndex.load(kb)
+  assert index.search("qinq") == []
+  path, _ = write_theory(
+    kb, TheoryDraft(title="QinQ double tag", hypothesis="Outer tag lost."),
+    today=date(2026, 8, 11),
+  )
+  index.add(_parse(path, "theory"))
+  assert [h.doc.kind for h in index.search("qinq")] == ["theory"]
+  # Replacing, not appending: one document per file.
+  index.add(_parse(path, "theory"))
+  assert len(index.by_kind("theory")) == 1
+
+
+def test_search_takes_several_kinds_and_excluded_statuses(kb) -> None:
+  index = KnowledgeIndex.load(kb)
+  query = "drop packet frames"
+  assert {h.doc.kind for h in index.search(query, kinds=("miss",))} == {
+    "miss"
+  }
+  assert "finding/a" not in [
+    h.doc.doc_id for h in index.search(query, exclude_status=("fixed",))
+  ]
+
+
+def test_the_floor_keeps_no_vectors(kb) -> None:
+  assert KnowledgeIndex.load(kb).vectors() == []
