@@ -78,8 +78,10 @@ _PREFIX = "kb_v"
 # is at least this close (cosine). Without a floor a vector search
 # returns its k nearest documents however far away they are, and a
 # query about nothing in the kb would come back with ten "results".
-# Measured on the real kb with bge-small-en-v1.5: unrelated queries
-# peak near 0.55, paraphrases of a finding score 0.65 and up.
+# Measured on the real kb with bge-small-en-v1.5: queries about
+# nothing in it peaked at 0.50 to 0.59, the finding a paraphrase was
+# aimed at scored 0.66 to 0.73. The margin is thin, as it is for any
+# small sentence model; a hit the words also matched is never cut.
 MIN_SIMILARITY = 0.6
 
 # A match in the title outweighs the same words in the body.
